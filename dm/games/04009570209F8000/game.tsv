@@ -1,0 +1,54 @@
+# Hogwarts Legacy (Switch 2, base v0). Unreal Engine 4.27.2, SDK 20.5.7 (Ounce), NVN2, Wwise, Bink.
+# Packed from a NUP container (scripts/pack_nup.py); add-on 04009570209F9001 holds preorderdata.
+# nnSdk (spec: Ounce) and NVN ship in subsdk0 rather than sdk. subsdk1 (NVIDIA NGX/DLSS) and subsdk2 (NVIDIA CUDA 12040) are not loaded: main imports 0 symbols from them.
+# See README.md for binary survey details and open validation.
+
+# ---- Identity ----
+title_id	04009570209F8000
+program_id	04009570209F8000
+
+# ---- App ----
+name	Hogwarts Legacy
+ipa	HogwartsLegacySwitch2.ipa
+app_category	public.app-category.games
+pad_layout	full
+
+# ---- Versions ----
+# The NUP has no NACP or display version metadata; v0 identifies the base package.
+build	v0	v0	main=cc7a50d7be519b885f078bc748fbc5a2	subsdk0=733ddba7e891fa4d3d3e1c2e994adb41
+package	v0
+shader_versions	v0
+
+# ---- Files ----
+# The Nintendo SDK (nnSdk-Generic_20_5_7, spec: Ounce) and NVN are in subsdk0.
+modules	main subsdk0
+romfs_marker	Phoenix/Content/Paks/pakchunk10-Switch.ucas
+zip_store	.bk2:.pak:.png:.ttf:.ucas:.utoc:.metallib
+
+# ---- Memory ----
+# Unreal Engine 4.27.2: nninitStartup reserves the engine region (ue_region.py matches main+0x1b76e50), and FMallocBinned3 is replaced by the host allocator (ue_malloc.py matches constructor main+0xf041f0, call main+0xbc0, vtable main+0x93ef570, slot 23).
+# Standard 5 GiB iOS guest block (Mac uses the Switch 2 128 GiB alias region automatically via dm_sdk_ounce() on subsdk0).
+mem_reserve	0x140000000
+mem_alias	0x118000000
+mem_stack	0x10000000
+# subsdk0 is built for the Switch 2 (spec: Ounce): 9 GiB application pool.
+app_pool	0x240000000
+# main.npdm declares 16 MiB of system resource (virtual address memory enabled).
+sys_resource	0x1000000
+
+# ---- Graphics ----
+# Unreal Engine 4.27 sets near-zero NVN depth (nvnDeviceSetDepthMode); offline pipeline bases use main0_z.
+depth_mode	zero
+# Metal 4 in-process MTL4Compiler pipelines on iOS (pass --gpu g17p for Apple A18 Pro offline archive).
+pso_mtl4	on
+# Overlap vertex work with prior pass fragments using the game's NVN barriers (DM_NVN_BARRIER=game).
+draw_barriers	game
+# SwitchDeviceProfiles.ini sets rhi.syncinterval=2; ue_cvar.py finds t.MaxFPS (main+0xa96fcf8) and rhi.SyncInterval (main+0xa7c92a8).
+fps_target	60
+# 720p docked, 540p handheld base for DM_RENDER_SCALE (r.ScreenPercentage / r.DynamicRes.*).
+render_base	1280x720 960x540
+
+# ---- Shader split ----
+# Unencrypted UE4 v11 paks (pakchunk0/9/10-Switch.pak) hold ShaderArchive-Global-SF_GLSL_SWITCH.ushaderbytecode and ShaderArchive-Phoenix_Chunk{0,9,10}-SF_GLSL_SWITCH.ushaderbytecode (Oodle/Zlib).
+shader_groups	ShaderArchive-Global-=global ShaderArchive-=game
+shader_note	Hogwarts Legacy Switch 2 shaders
