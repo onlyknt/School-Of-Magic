@@ -67,6 +67,22 @@ private func gameMenuItems() -> [UIMenuElement] {
         upload.subtitle = PrewarmUpload.detail
         items.append(UIMenu(options: .displayInline, children: [upload]))
     }
+    if dm_pipeline_enabled() != 0 {
+        let commands: [(String, Int32)] = [
+            ("Start transition (manual)", 0),
+            ("New world visible (manual)", 1),
+            ("Cancel transition", 2)
+        ]
+        let actions = commands.map { name, command in
+            UIAction(title: name) { _ in
+                if dm_pipeline_transition_action(command) == 0 {
+                    NSLog("Pipeline marker not accepted: attach Instruments first; start before marking visible; cancel before restarting.")
+                }
+            }
+        }
+        let markers = UIMenu(title: "Pipeline profiling (manual)", children: actions)
+        items.insert(UIMenu(options: .displayInline, children: [markers]), at: 0)
+    }
     // First, above the layout and the settings: it is the one mid-game action a player reaches for often
     let shot = UIAction(title: GameMenuText.screenshot.text, image: UIImage(systemName: "camera")) { _ in front_screenshot_take() }
     items.insert(UIMenu(options: .displayInline, children: [shot]), at: 0)

@@ -1278,15 +1278,6 @@ check_t_m11_tbdr_hygiene: t_m11_tbdr_hygiene
 	MTL_DEBUG_LAYER=1 DM_NVN_STORE_ELIDE=0 ./t_m11_tbdr_hygiene --no-elide
 	MTL_DEBUG_LAYER=1 DM_NVN_DISPATCH_BARRIER_RANGE=0 ./t_m11_tbdr_hygiene --no-range
 
-# Stage 3: MTLIOCommandQueue + bc_packed cold-texture streaming & Metal 4 GPU compute decompression
-t_mtlio_bc_packed: t_mtlio_bc_packed.m $(MTL_T_DEP)
-	clang $(CFLAGS) -fobjc-arc -o $@ t_mtlio_bc_packed.m $(MTL_T_SRC) $(FW)
-.PHONY: check_t_mtlio_bc_packed
-check_t_mtlio_bc_packed: t_mtlio_bc_packed
-	MTL_DEBUG_LAYER=1 ./t_mtlio_bc_packed
-	MTL_DEBUG_LAYER=1 DM_NVN_ENC_THREAD=0 ./t_mtlio_bc_packed
-	MTL_DEBUG_LAYER=1 DM_MTLIO_COLD=0 ./t_mtlio_bc_packed
-
 # Native Yaz0 decoder used by shader_split.py (dm/gfx/tools/yaz0.c): CPU test and exact-buffer ASan/UBSan target (also brings yaz0.c into lint_c.py compdb)
 t_yaz0: t_yaz0.c ../tools/yaz0.c
 	clang -O2 -g -Wall -Wextra -o $@ t_yaz0.c ../tools/yaz0.c

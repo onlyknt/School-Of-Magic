@@ -201,6 +201,9 @@ if [ "$GFXAPI" = vulkan ]; then MSLDIR=vk; elif [ "$GFXAPI" = gl ]; then MSLDIR=
 # FONT_PY names a python that has it)
 mkdir -p Gen/dm/font && "${FONT_PY:-${DM_PYTHON:-python3}}" "$DM/tools/make_shared_fonts.py" Gen/dm/font "${STD_FONT:-/System/Library/Fonts/Supplemental/Arial Unicode.ttf}" > /dev/null \
   || die "make_shared_fonts.py (pip install fonttools, or FONT_PY=python with fontTools; STD_FONT=a TTF)"
+if [ -d "$DM/ios/Fonts" ]; then
+  mkdir -p Gen/dm/Fonts && cp -f "$DM/ios/Fonts/"*.ttf Gen/dm/Fonts/ || die "copy launcher fonts"
+fi
 # App icon: the game's own icon (icon.jpg saved from the control data by nx_extract, the English 256x256 one). DM_ICON can point at another image; by default the icon.jpg next to the RomFS is used.
 # It is scaled to a 1024x1024 PNG in the asset catalog Gen/Assets.xcassets (a single-size app icon; actool generates the other sizes); with neither, no icon is set and the home-screen icon is blank.
 # The catalog is always created (the project always lists it, see project.yml); without an icon it stays empty and DM_APPICON is not set
@@ -211,6 +214,9 @@ if [ -f "$ICON" ]; then
   # sips skips an empty file with a warning and exits 0 without writing the PNG; actool then builds the app without an icon and says nothing, so the PNG itself is checked
   sips -s format png -z 1024 1024 "$ICON" --out "$AI/icon.png" > /dev/null && [ -s "$AI/icon.png" ] || die "the icon $ICON is not an image sips can read (empty, unreadable or not an image): give a JPEG or PNG"
   printf '{"images":[{"filename":"icon.png","idiom":"universal","platform":"ios","size":"1024x1024"}],"info":{"author":"xcode","version":1}}\n' > "$AI/Contents.json"
+  HI=Gen/Assets.xcassets/HogwartsLegacy.imageset; mkdir -p "$HI" || die "mkdir $HI"
+  sips -s format png -z 240 240 "$ICON" --out "$HI/HogwartsLegacy.png" > /dev/null && [ -s "$HI/HogwartsLegacy.png" ] || die "launcher tile icon"
+  printf '{"images":[{"filename":"HogwartsLegacy.png","idiom":"universal"}],"info":{"author":"xcode","version":1}}\n' > "$HI/Contents.json"
   echo "DM_APPICON = AppIcon" >> Gen/dm.xcconfig
   t "app icon: $ICON"
 else t "no app icon ($ICON not found): the home-screen icon stays blank"; fi

@@ -1,6 +1,7 @@
 // Core Haptics adapts the game's bands; it cannot reproduce the Switch's exact waveforms.
 // All engines and players belong to one serial queue. Guest threads enqueue ordered snapshots only.
 #import "haptics_apple.h"
+#include "haptics_phone_detail.h"
 #import <CoreHaptics/CoreHaptics.h>
 #import <TargetConditionals.h>
 #if TARGET_OS_IPHONE
@@ -264,6 +265,107 @@ static void report(NSError *e, NSString *target, const char *stage) {
             DmRumbleChannel *c = weak; if (c && c.silenceGeneration == silence) [c stop];
         });
     }
+}
+@end
+
+// The phone has one actuator, not two controller handles. Keep each source band's envelope and
+// sharpness independently on one engine, plus a conservative transient for fast amplitude onsets.
+// Apple's Core Haptics real-time sample uses retained continuous players and separate transient events:
+// https://developer.apple.com/documentation/corehaptics/updating-continuous-and-transient-haptic-parameters-in-real-time
+// Built on Mac too so t_haptics_apple can exercise the actual adapter with fake engines.
+@interface DmPhoneChannel : DmRumbleChannel {
+    dm_phone_mapper mapper;
+    dm_haptic_level sent[4];
+}
+@property(nonatomic) NSArray<id<CHHapticAdvancedPatternPlayer>> *bands;
+@property(nonatomic) id<CHHapticPatternPlayer> impact;
+@property(nonatomic) uint64_t epoch;
+@property(nonatomic) NSTimeInterval scheduled;
+- (void)applyState:(dm_haptic_state)state at:(uint64_t)stamp;
+@end
+@implementation DmPhoneChannel
+- (void)discardDetail {
+    self.bands = nil; self.impact = nil; self.scheduled = 0;
+    memset(&mapper, 0, sizeof mapper); memset(sent, 0, sizeof sent);
+}
+- (void)stoppedEngine:(NSException *)x stage:(const char *)stage {
+    [self discardDetail];   // a dead engine's players must not be called, even to silence them
+    [super stoppedEngine:x stage:stage];
+}
+- (void)halt {
+    for (id<CHHapticAdvancedPatternPlayer> p in self.bands) [p stopAtTime:CHHapticTimeImmediate error:nil];
+    [self.impact stopAtTime:CHHapticTimeImmediate error:nil];
+    [self discardDetail];
+    [super halt];   // cancels callbacks and stops the shared engine
+}
+- (BOOL)makeBands:(NSError **)error {
+    CHHapticEvent *event = [[CHHapticEvent alloc] initWithEventType:CHHapticEventTypeHapticContinuous parameters:@[
+        [[CHHapticEventParameter alloc] initWithParameterID:CHHapticEventParameterIDHapticIntensity value:1],
+        [[CHHapticEventParameter alloc] initWithParameterID:CHHapticEventParameterIDHapticSharpness value:0.5]
+    ] relativeTime:0 duration:30];
+    // Controls stay outside the loop: the 30 s boundary must not replay an initial zero or full intensity.
+    CHHapticPattern *pattern = [[CHHapticPattern alloc] initWithEvents:@[event] parameters:@[] error:error];
+    if (!pattern) return NO;
+    NSMutableArray *players = [NSMutableArray new]; self.bands = players;
+    for (int i = 0; i < 4; i++) {
+        id<CHHapticAdvancedPatternPlayer> p = [self.engine createAdvancedPlayerWithPattern:pattern error:error];
+        if (!p) return NO;
+        [players addObject:p]; p.loopEnabled = YES; p.isMuted = YES;
+        if (![p startAtTime:CHHapticTimeImmediate error:error]) return NO;
+        if (![p sendParameters:@[[[CHHapticDynamicParameter alloc] initWithParameterID:CHHapticDynamicParameterIDHapticIntensityControl value:0 relativeTime:0]]
+                        atTime:CHHapticTimeImmediate error:error]) return NO;
+        p.isMuted = NO;
+        sent[i] = (dm_haptic_level){-1, -1};   // send even an initially silent band's sharpness once
+    }
+    return YES;
+}
+- (void)applyState:(dm_haptic_state)state at:(uint64_t)stamp {
+    [self guarded:"phone detail" work:^{
+        if (self.epoch != state.epoch) { [self halt]; self.epoch = state.epoch; }   // cancel future controls on toggle/reset/handover
+        dm_phone_detail detail = dm_phone_map(&self->mapper, state.motor, gain, stamp);
+        BOOL active = NO;
+        for (int i = 0; i < 4; i++) active |= detail.band[i].intensity > 0;
+        uint64_t silence = ++self.silenceGeneration;
+        NSError *error = nil;
+        if (!self.bands) {
+            if (!active) return;
+            if (now() < self.retryAfter) { dm_haptics_clear(self.player); return; }
+            if (![self startEngine]) return;
+            if (![self makeBands:&error]) { [self failed:error stage:"phone create bands"]; return; }
+        }
+        uint64_t host = now_ns();
+        NSTimeInterval at = dm_phone_schedule_time(stamp, host, self.engine.currentTime, self.scheduled);
+        self.scheduled = at;
+        for (int i = 0; i < 4; i++) {
+            dm_haptic_level level = detail.band[i];
+            if (!memcmp(&self->sent[i], &level, sizeof level)) continue;
+            NSArray *parameters = @[
+                [[CHHapticDynamicParameter alloc] initWithParameterID:CHHapticDynamicParameterIDHapticIntensityControl value:level.intensity relativeTime:0],
+                [[CHHapticDynamicParameter alloc] initWithParameterID:CHHapticDynamicParameterIDHapticSharpnessControl value:level.sharpness - 0.5f relativeTime:0]
+            ];
+            if (![self.bands[i] sendParameters:parameters atTime:at error:&error]) { [self failed:error stage:"phone send bands"]; return; }
+            self->sent[i] = level;
+        }
+        // A stalled queue cannot faithfully replay old impacts. Keep persistent levels, but do not add delayed clicks.
+        if (detail.transient.intensity > 0 && host >= stamp && host - stamp <= DM_PHONE_STALE_NS) {
+            CHHapticEvent *event = [[CHHapticEvent alloc] initWithEventType:CHHapticEventTypeHapticTransient parameters:@[
+                [[CHHapticEventParameter alloc] initWithParameterID:CHHapticEventParameterIDHapticIntensity value:detail.transient.intensity],
+                [[CHHapticEventParameter alloc] initWithParameterID:CHHapticEventParameterIDHapticSharpness value:detail.transient.sharpness]
+            ] relativeTime:0];
+            CHHapticPattern *pattern = [[CHHapticPattern alloc] initWithEvents:@[event] parameters:@[] error:&error];
+            if (!pattern) { [self failed:error stage:"phone impact pattern"]; return; }
+            [self.impact stopAtTime:at error:nil];   // bound overlap; transients are separated by at least 20 ms
+            self.impact = [self.engine createPlayerWithPattern:pattern error:&error];
+            if (!self.impact || ![self.impact startAtTime:at error:&error]) { [self failed:error stage:"phone impact player"]; return; }
+        }
+        self.failures = 0;
+        if (!active) {
+            __weak DmPhoneChannel *weak = self;
+            dispatch_after(dispatch_time(DISPATCH_TIME_NOW, NSEC_PER_SEC), queue, ^{
+                DmPhoneChannel *c = weak; if (c && c.silenceGeneration == silence) [c stop];
+            });
+        }
+    }];
 }
 @end
 
@@ -791,10 +893,12 @@ static void sink_apply(dm_haptic_state s) {   // on the queue: Rumble strength a
 }
 static void sink_silence(int p) { dm_haptic_state z = {0}; z.player = p; if (sinks[p]) sinks[p](&z); }
 static void apply(dm_haptic_state s) {
+    uint64_t stamp = now_ns();   // capture under the guest-state lock, before dispatch queue/startup latency
     dispatch_async(queue, ^{ @autoreleasepool {
         if (s.epoch != dm_haptics_epoch(s.player)) return;
         if (sinks[s.player]) { sink_apply(s); return; }   // the player is in range, as channels[] below assumes (hle_haptics.c)
         NSArray<DmRumbleChannel *> *out = channels[s.player];
+        if ([out.firstObject isKindOfClass:DmPhoneChannel.class]) { [(DmPhoneChannel *)out.firstObject applyState:s at:stamp]; return; }
 #if !TARGET_OS_IPHONE
         if ([out.firstObject isKindOfClass:DmDs4Channel.class]) { ds4_apply(s); return; }
         if ([out.firstObject isKindOfClass:DmProChannel.class]) { pro_apply(s); return; }
@@ -871,7 +975,9 @@ static void configure(int p, GCController *controller) {
 #if TARGET_OS_IPHONE
     else if (!p && phoneSupported) {
         // Do not initialize the phone's engine before the game's audio session is active.
-        add_engine(p, -1, @"phone", ^CHHapticEngine *(NSError **e) { return [[CHHapticEngine alloc] initWithAudioSession:AVAudioSession.sharedInstance error:e]; });
+        DmPhoneChannel *c = [DmPhoneChannel new]; c.player = p; c.motor = -1; c.target = @"phone detail";
+        c.createEngine = ^CHHapticEngine *(NSError **e) { return [[CHHapticEngine alloc] initWithAudioSession:AVAudioSession.sharedInstance error:e]; };
+        [channels[p] addObject:c];
     }
 #endif
     dm_haptics_route(p, channels[p].count != 0);

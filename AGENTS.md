@@ -43,7 +43,7 @@ This repository runs Nintendo Switch and Switch 2 binaries natively on Apple sil
 
 ### 3. Graphics & Shader Pipeline (`dm/gfx/`)
 - **`nvn/hle_nvn.c`:** Guest NVN/NVN2 interface layer, command recording, swapchain pacing, and `DM_NVN_TSV` / `DM_SLOWFRAME` timing instrumentation (`trow()`, `dump_frame()`).
-- **`nvn/nvn_mtl.h` / `nvn/nvn_mtl.m`:** Metal 4 replay backend: `mtl_init_once()` (`MTL4CommandQueue` `g_q4`, `MTL4Compiler` `g_host_comp4`, `MTLResidencySet` `g_res`), `mtl_sub_begin()` / `sub_cut_()` / `mtl_sub_commit()`, `m4_util_commit()`, `mtl_ws_guard()` working-set guardrail (`DM_MTL_EVICT_MB` + `nvn_mtl_set_cold_evict_hook()`), and built-in `MTL4CounterHeap` pass profiling (`DM_NVN_GPUPROF` → `gp_begin()`, `gp_end()`, `gp_report()`).
+- **`nvn/nvn_mtl.h` / `nvn/nvn_mtl.m`:** Metal 4 replay backend: `mtl_init_once()` (`MTL4CommandQueue` `g_q4`, `MTL4Compiler` `g_host_comp4`, `MTLResidencySet` `g_res`), `mtl_sub_begin()` / `sub_cut_()` / `mtl_sub_commit()`, `m4_util_commit()`, `mtl_ws_guard()` working-set guardrail (`DM_MTL_EVICT_MB`), and built-in `MTL4CounterHeap` pass profiling (`DM_NVN_GPUPROF` → `gp_begin()`, `gp_end()`, `gp_report()`).
 - **`nvn/nvn_owner.m` / `nvn_dirty.c` / `nvn_refl.m`:** Resource lifetime ownership, page-fault dirty tracking, and reflection parsing; `dmsh_chain.h` / `dmsh_abi.h` define the global shader chain version (`DMSH_CHAIN`) and driver-bank ABI.
 - **`tex/nvn_deswizzle_gpu.m`:** Unified Metal 4 compute texture deswizzling (`nvn_deswz_gpu_init_m4()`).
 - **`tools/`:** `uepak.py` (`OodleHost` pak/IoStore extraction), `shader_split.py` (builds `shader_map`/`facts`/`pairs`), `dmsh_build.py` / `dmsh_chain.py` (Switch Maxwell → SPIR-V → MSL → `.metallib`), `c1_guard.py`, `cb_extent.py`, `pso_offline.py`.

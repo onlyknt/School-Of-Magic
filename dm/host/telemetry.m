@@ -22,6 +22,9 @@
 #endif
 #include "dm.h"
 #include "telemetry.h"
+#define DM_PIPELINE_IMPLEMENTATION
+#include "pipeline_telemetry.h"
+#include "pipeline_telemetry.inc"
 
 int proc_pid_rusage(int pid, int flavor, rusage_info_t *buffer);
 int dm_thermal_now(void);
@@ -31,6 +34,7 @@ __attribute__((weak)) int dm_low_power_now(void) { return NSProcessInfo.processI
 __attribute__((weak)) void dm_fs_io_stats(dm_fs_io_stats_t *out) { if (out) memset(out, 0, sizeof *out); }
 __attribute__((weak)) void dm_guest_file_stats(dm_gf_stats_t *out) { if (out) memset(out, 0, sizeof *out); }
 __attribute__((weak)) void mtl_pso_telemetry(dm_mtl_telem_t *out) { if (out) memset(out, 0, sizeof *out); }
+__attribute__((weak)) void dm_pipeline_pso_snapshot(uint64_t values[4]) { memset(values, 0, 4 * sizeof *values); }
 __attribute__((weak)) void dm_memstat_start_late(void) {}
 __attribute__((weak)) void dm_memstat_phase_sample(double t_s) { (void)t_s; }
 __attribute__((weak)) void dm_memstat_flush(void) {}
@@ -174,6 +178,8 @@ static void write_tsv_row_locked(const snap_t *s, dm_phase_id ph) {
     if (!g_tf) return;
     const double M = 1048576.0, G = 1073741824.0;
     uint64_t pso_wait_ns = s->mtl.sync_pso_ns + s->mtl.sync_lib_ns;
+    uint64_t pipeline_pso[4] = {0};
+    if (dm_pipeline_pso_snapshot) dm_pipeline_pso_snapshot(pipeline_pso);
     fprintf(g_tf,
             "%.3f\t%s\t%llu\t%d\t%d\t"
             "%.1f\t%.1f\t%.1f\t%.1f\t%.1f\t%.1f\t%.1f\t"
@@ -182,7 +188,7 @@ static void write_tsv_row_locked(const snap_t *s, dm_phase_id ph) {
             "%llu\t%llu\t%llu\t"
             "%.1f\t%.1f\t%.1f\t%.2f\t%.1f\t%.1f\t%.1f\t"
             "%.2f\t%.2f\t%.2f\t%.2f\t"
-            "%llu\t%llu\t%.2f\n",
+            "%llu\t%llu\t%.2f\t%llu\t%llu\t%llu\t%llu\n",
             s->t_s, k_phase_names[ph <= DM_PHASE_DONE ? ph : DM_PHASE_DONE], (unsigned long long)s->frame, s->thermal, s->low_power,
             s->footprint / M, s->avail / M, s->metal_alloc / M, s->metal_rec_ws / M, s->gfx_ledger / M, s->compressed / M, s->peak_fp / M,
             (unsigned long long)s->disk_r, (unsigned long long)s->disk_w, (unsigned long long)s->log_w, (unsigned long long)s->pageins,
@@ -193,7 +199,9 @@ static void write_tsv_row_locked(const snap_t *s, dm_phase_id ph) {
             s->gf.disk_bytes / M, s->gf.dirty_bytes / M, s->gf.punched_bytes / M, s->gf.free_imp_bytes / G,
             s->gf.ios_swap_used_bytes / M, s->gf.ios_swap_moved_bytes / M, s->mtl.metal_swap_used_bytes / M,
             s->proc_cpu_ns / 1e6, s->proc_pcore_ns / 1e6, s->gpu_util_ns / 1e6, s->cpu_energy_nj / 1e6,
-            (unsigned long long)s->mtl.compiled, (unsigned long long)s->mtl.arch_hit, pso_wait_ns / 1e6);
+            (unsigned long long)s->mtl.compiled, (unsigned long long)s->mtl.arch_hit, pso_wait_ns / 1e6,
+            (unsigned long long)pipeline_pso[0], (unsigned long long)pipeline_pso[1],
+            (unsigned long long)pipeline_pso[2], (unsigned long long)pipeline_pso[3]);
     fflush(g_tf);
 }
 
@@ -231,6 +239,11 @@ void dm_telemetry_start(void) {
             if (rp) { strlcpy(g_shot_path, rp, sizeof g_shot_path); free(rp); }
         }
         const char *tp = getenv("DM_TELEMETRY");
+        char pipeline_path[64];
+        if (!tp && dm_pipeline_enabled()) {
+            snprintf(pipeline_path, sizeof pipeline_path, "pipeline-telemetry-%d.tsv", getpid());
+            tp = pipeline_path;
+        }
         if (tp && *tp && strcmp(tp, "0") && strcmp(tp, "off")) {
             char *rp = resolve_ios_doc_path(tp);
             if (rp) {
@@ -247,7 +260,7 @@ void dm_telemetry_start(void) {
                                   "gf_disk_mb\tgf_dirty_mb\tgf_punched_mb\tgf_free_gb\t"
                                   "ios_swap_used_mb\tios_swap_moved_mb\tmetal_swap_used_mb\t"
                                   "proc_cpu_ms\tproc_pcore_ms\tgpu_util_ms\tcpu_energy_mj\t"
-                                  "pso_compiled\tpso_arch_hit\tpso_wait_ms\n");
+                                  "pso_compiled\tpso_arch_hit\tpso_wait_ms\tnative_pso_create_ok\tnative_pso_create_fail\tarchive_lookup_attempt_hit\tarchive_lookup_attempt_miss\n");
                     fflush(g_tf);
                 }
                 free(rp);
@@ -468,6 +481,7 @@ void dm_telemetry_tick_frame(uint64_t frame, double t_s) {
 }
 
 void dm_telemetry_flush_exit(const char *why) {
+    dm_pipeline_transition_action(2); // close a pending manual interval as cancelled, never successful
     snap_t s; take_snap(&s);
     os_unfair_lock_lock(&g_tlock);
     dm_phase_id ph = (dm_phase_id)atomic_load_explicit(&g_cur_phase, memory_order_relaxed);

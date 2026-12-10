@@ -32,6 +32,33 @@ def rows_with_languages(listed):   # the settings rows, by variable, of a game w
 
 
 class LauncherSettingsTests(unittest.TestCase):
+    def setUp(self):
+        # This checkout keeps only the user's Hogwarts profile. Exercise other
+        # defaults with isolated fixtures, not restored production profiles.
+        original_load = settings.game.load
+        source = original_load('04009570209F8000')
+        tmp = self.enterContext(tempfile.TemporaryDirectory())
+        fixtures = {}
+
+        def load(gid=None):
+            if gid == source.id or gid is None:
+                return original_load(gid)
+            if gid not in fixtures:
+                folder = Path(tmp) / gid
+                folder.mkdir()
+                values = {k: '\t'.join(v) for k, v in source.rows}
+                values.update(title_id=gid, program_id=gid, name='Launcher test fixture',
+                              fps_target='0', present_snap='off', pso_mtl4='off')
+                values.pop('render_base', None)
+                if gid == BOTW:
+                    values.update(fps_target='60', present_snap='on', pso_mtl4='on',
+                                  render_base='1600x900 1280x720')
+                (folder / 'game.tsv').write_text(''.join(f'{k}\t{v}\n' for k, v in values.items()), encoding='utf-8')
+                fixtures[gid] = settings.game.Game(folder)
+            return fixtures[gid]
+
+        self.enterContext(patch.object(settings.game, 'load', side_effect=load))
+
     def test_game_language_row_offers_the_games_own_or_every_language_when_unknown(self):
         self.assertNotIn('DM_LANG', rows_with_languages(['ja']))   # one language: nothing to pick
         s = rows_with_languages(['en-US', 'ja'])['DM_LANG']
@@ -46,6 +73,26 @@ class LauncherSettingsTests(unittest.TestCase):
                 s = build(gid, api)['DM_PRESENT_UPSCALE']
                 self.assertEqual((s['kind'], s['section'], s['default']), ('choice', 'Game', 'off'))
                 self.assertEqual(s['options'], [['off', 'Standard'], ['metalfx', 'MetalFX']])
+
+    def test_hogwarts_dlss_diagnostics_are_not_launcher_modes(self):
+        for platform in ('ios', 'mac'):
+            with self.subTest(platform=platform):
+                rows = build('04009570209F8000', 'nvn', platform)
+                self.assertNotIn('DM_NVN_DLSS_MODE', rows)
+                self.assertNotIn('DM_FILL_SCREEN', rows)
+                self.assertNotIn('DM_RENDER_SCALE', rows)
+                self.assertNotIn('DM_DYNAMIC_RESOLUTION', rows)
+        backend = (ROOT / 'dm/gfx/nvn/nvn_mtl.m').read_text()
+        self.assertNotIn('getenv("DM_NVN_DLSS_MODE")', backend)
+        self.assertIn('getenv("DM_NVN_DLSS_BILINEAR")', backend)
+        for removed in ('SPATIAL', 'LOG', 'MV_FLIP', 'JITTER_FLIP', 'RESET_DRS', 'REACTIVE', 'REACTIVE_COLOR'):
+            self.assertNotIn(f'getenv("DM_NVN_DLSS_{removed}")', backend)
+        self.assertIn('dlss_motion_to_input(e, &a, &mot, iw, ih)', backend)
+        self.assertNotIn('dlss_reactive_pso', backend)
+        self.assertNotIn('kernel void dlss_reactive', (ROOT / 'dm/gfx/msl/copy.metal').read_text())
+        cvars = (ROOT / 'dm/host/hle_uecvar.c').read_text()
+        self.assertNotIn('getenv("DM_RENDER_SCALE")', cvars)
+        self.assertNotIn('getenv("DM_DYNAMIC_RESOLUTION")', cvars)
 
     def test_hdr_is_opt_in_on_both_platforms(self):   # the host reads DM_HDR 1 and 2 (nvn_mtl.m hdr_mode, hle_vi.c); every graphics API presents through the same path
         for platform in ('ios', 'mac'):
@@ -195,7 +242,7 @@ class LauncherSettingsTests(unittest.TestCase):
     def test_iphone_switches_only_on_the_iphone(self):   # the frame-rate counter, touch feedback and menu button are the iOS front end's (front_ios.m, DmGamepad.m)
         ios, mac = build(BOTW, 'nvn'), build(BOTW, 'nvn', 'mac')
         self.assertEqual(build(BOTW, 'nvn', 'ios').keys(), ios.keys())   # ios when unset
-        self.assertEqual(set(ios) - set(mac), {'DM_SHOW_FPS', 'DM_TOUCH_HAPTICS', 'DM_MENU_BUTTON', 'DM_ROTATION', 'DM_FILL_SCREEN', 'DM_VIEWPORT_CUSTOM', 'DM_VIEWPORT_SCALE', 'DM_VIEWPORT_X', 'DM_VIEWPORT_Y'})
+        self.assertEqual(set(ios) - set(mac), {'DM_SHOW_FPS', 'DM_TOUCH_HAPTICS', 'DM_MENU_BUTTON', 'DM_ROTATION', 'DM_VIEWPORT_CUSTOM', 'DM_VIEWPORT_SCALE', 'DM_VIEWPORT_X', 'DM_VIEWPORT_Y'})
         menu = ios['DM_MENU_BUTTON']
         self.assertEqual((menu['section'], menu['kind'], menu['default']), ('Controls', 'choice', 'dim'))
         self.assertEqual(menu['options'], [['dim', 'Dimmed'], ['fade', 'Auto-hide'], ['off', 'Off']])

@@ -2100,15 +2100,11 @@ with open(P('fixups.tsv'), 'w') as f:
     if RENDER_SCALE:   # a render-scale stub reads state +0x10, up to this scale (the loader holds DM_RENDER_SCALE to it; dm/games/settings.py offers the setting up to it)
         assert isinstance(RENDER_SCALE, int) and 1 <= RENDER_SCALE <= 9, f'render scale stub: ctx.render_scale is a whole largest scale, 1 to 9: {RENDER_SCALE!r}'
         f.write(f'# RENDER_SCALE\t{RENDER_SCALE}\n')
-    elif 'r.ScreenPercentage' in UE_CVARS:
-        f.write('# RENDER_SCALE\t1\n')
     if STEP_MAX:   # the largest step the frame step stubs give the game (the host holds frames and pays back within it)
         assert isinstance(STEP_MAX, int) and 1 <= STEP_MAX <= 3, f'frame step stub: ctx.step_max is a whole step, 1 to 3: {STEP_MAX!r}'
         f.write(f'# STEP_MAX\t{STEP_MAX}\n')
     if NAME == 'main':
-        caps = set(PATCHES['CAPABILITIES'].get(BUILD_ID, ())) | FS_CAPABILITIES
-        if 'r.DynamicRes.OperationMode' in UE_CVARS: caps.add('DYNAMIC_RESOLUTION')
-        for capability in sorted(caps):
+        for capability in sorted(set(PATCHES['CAPABILITIES'].get(BUILD_ID, ())) | FS_CAPABILITIES):
             assert re.fullmatch(r'[A-Z][A-Z0-9_]*', capability), f'invalid capability {capability}'
             f.write(f'# {capability}\t1\n')
     for off, ob, nb, why in ALIAS_APPLIED:

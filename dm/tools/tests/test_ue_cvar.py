@@ -1,6 +1,7 @@
 """Unreal console variables found by their registered names (dm/tools/ue_cvar.py) on synthetic code, no game files: UE 4.18's constructor form with the object loaded before the
 name, UE 4.2x / 5's register call with the value pointer stored after it (and a base constructor between), a lookup that only reads the name, a name registered twice (including
 across encodings), UTF-8 and UTF-32 names, the next variable's registration not taken for this one's; and every profile's ue_fps_cvar is a name the rewriter looks for."""
+import re
 import struct
 import sys
 import unittest
@@ -144,6 +145,37 @@ class FindTest(unittest.TestCase):
         o, why = find(image(lambda a: register_form(a, NAME, OBJ), lambda a: register_form(a, NAME, OBJ2)))
         self.assertIsNone(o)
         self.assertTrue(why.startswith('[RED] ') and '2 objects' in why, why)
+
+    def test_find_all_registered_names(self):
+        # More than the old eight-entry loader limit, with every supported name and TCHAR encoding.
+        for z in (1, 2, 4):
+            with self.subTest(encoding=z):
+                img = bytearray(END)
+                struct.pack_into('<I', img, CTOR, RET)
+                expected = {}
+                for i, name in enumerate(ue_cvar.NAMES):
+                    at, s, obj = 0x1000 + i * 0x80, NAME + i * 0x80, DATA + 0x100 + i * 0x40
+                    put_name(img, s, name, z)
+                    words = register_form(at, s, obj)
+                    struct.pack_into('<' + 'I' * len(words), img, at, *words)
+                    expected[name] = obj
+                found, why = ue_cvar.find_all(bytes(img), TEXT, RO, DATA)
+                self.assertEqual(found, expected, why)
+                self.assertEqual(why, [])
+
+    def test_render_names_and_loader_capacity(self):
+        host = Path(__file__).resolve().parents[2] / 'host'
+        render = (host / 'hle_uecvar.c').read_text().split('static ue_render_override g_ue_render[] = {', 1)[1].split('};', 1)[0]
+        names = re.findall(r'\.name = "([^"]+)"', render)
+        self.assertEqual(len(names), 6)
+        self.assertTrue(set(names).issubset(ue_cvar.NAMES))
+        self.assertEqual(len(set(ue_cvar.NAMES)), len(ue_cvar.NAMES))
+        capacity = int(re.search(r'ue_cvar\[(\d+)\]', (host / 'dm.h').read_text()).group(1))
+        self.assertLessEqual(len(ue_cvar.NAMES), capacity)
+        self.assertTrue(all(len(n.encode()) < 32 for n in ue_cvar.NAMES))
+        env_docs = (host.parents[1] / 'docs' / 'env_switches.tsv').read_text()
+        for switch in re.findall(r'\.env = "([^"]+)"', render):
+            self.assertIn(switch + '\t', env_docs)
 
     def test_find_all(self):
         found, why = ue_cvar.find_all(bytes(image(lambda a: register_form(a, NAME, OBJ))), TEXT, RO, DATA)

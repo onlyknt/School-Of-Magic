@@ -25,12 +25,45 @@ Switch 2 release (`04009570209F8000`, base `v0`), built with Unreal Engine 4.27.
 - `SwitchDeviceProfiles.ini` sets `rhi.syncinterval=2` (30 fps stock) and `r.Streaming.PoolSize=2000`.
 - `ue_cvar.py` detects `t.MaxFPS` (`main+0xa96fcf8`), `rhi.SyncInterval` (`main+0xa7c92a8`), and `r.Streaming.PoolSize` (`main+0xa96e260`), so the profile sets `fps_target 60` via the shared Unreal frame-rate control path.
 
+## Opt-in rendering controls for profiling
+
+The host supports the following environment overrides. **All are unset by default**: leaving them absent (or setting `default`) preserves the game's settings, including its device profile. Values are read once at the first present; restart the app after editing `Documents/env.txt` on iOS, or use launch environment variables on Mac.
+
+| Switch | Unreal variable | Accepted values | Lower-work direction |
+|---|---|---|---|
+| `DM_UE_VIEW_DISTANCE_SCALE` | `r.ViewDistanceScale` | float `0–10` | smaller: nearer distance-culling for eligible objects |
+| `DM_UE_FOLIAGE_DENSITY_SCALE` | `foliage.DensityScale` | float `0–1` | smaller: fewer density-scalable foliage instances |
+| `DM_UE_FOLIAGE_LOD_DISTANCE_SCALE` | `foliage.LODDistanceScale` | float `0.01–10` | smaller: coarser foliage LODs sooner |
+| `DM_UE_STATIC_MESH_LOD_DISTANCE_SCALE` | `r.StaticMeshLODDistanceScale` | float `0.01–10` | larger: coarser static-mesh LODs sooner |
+| `DM_UE_SHADOW_QUALITY` | `r.ShadowQuality` | integer `0–5` | smaller: lower dynamic shadow quality; `0` requests off |
+| `DM_UE_SHADOW_DISTANCE_SCALE` | `r.Shadow.DistanceScale` | float `0–10` | smaller: shorter cascaded shadow distance |
+
+The scanner verified each variable's registration in the base `v0` main binary. **Rewrite main with the updated `dm/tools/ue_cvar.py` and rebuild the host before using them**: older `main.fixups.tsv` files only name the frame-rate and texture-pool variables. A switch whose variable is missing is logged and skipped, as is an invalid value. No title-specific addresses are hardcoded in the host.
+
+These use the existing direct-value mechanism, writing both game/render copies only when different and reapplying if the game resets them. They do not execute Unreal console callbacks or sinks: a subsystem with cached settings may not respond immediately or at all; foliage density may require a new scene/rebuild, and only foliage authored for density scaling participates. They do not disable actor classes, AI, collision, quests or baked shadows. Visual effects and performance savings remain unvalidated on device.
+
+For the initial Instruments baseline, keep all six absent. For later A/B runs, uncomment **one** line at a time in `Documents/env.txt`, restart and use the same gameplay route:
+
+```ini
+# DM_UE_VIEW_DISTANCE_SCALE=0.75
+# DM_UE_FOLIAGE_DENSITY_SCALE=0.5
+# DM_UE_FOLIAGE_LOD_DISTANCE_SCALE=0.75
+# DM_UE_STATIC_MESH_LOD_DISTANCE_SCALE=1.5
+# DM_UE_SHADOW_QUALITY=2
+# DM_UE_SHADOW_DISTANCE_SCALE=0.75
+```
+
 ## Found on this game
 
 - `dm/tools/patch_nso.py`: extended `SDK_MATCH_CUTS` / `SDK_MATCH_STUBS` lookup so `subsdk<N>` modules containing `b'_nnSdk-'` receive `sdk_patches.py`'s `'sdk'` rules (required on iOS so `subsdk0`'s `AddressRegionManager` node area shrinks from 1 GB to 62 MB).
 - `dm/host/hle_codec.c`: added `nn::codec::GetHardwareOpusDecoderManagerUsingIoBufferCount` (`h_codec_HwOpusMgrUsingIo`), which previously fell through to Nintendo's `subsdk0` implementation and dereferenced the host `opus_mgr`'s `pthread_mutex_t` signature (`0x4d55545a`) during Wwise audio startup.
 - `dm/gfx/nvn/hle_nvn.c`: added `nvnWindowBuilderSetHdrDisplayMetadata`, `nvnWindowBuilderSetHdrContentMetadata`, `nvnWindowSetHdrDisplayMetadata`, and `nvnWindowSetHdrContentMetadata` for NVN2 HDR metadata hints.
 
+- [DLSS motion vectors at the output's size](../../../docs/reference/rendering.md#dlss-motion-vectors-at-the-outputs-size): PR [#3870](https://github.com/seedds/nxnative/pull/3870) converts the game's output-size motion map to input-size texels and input-pixel units before MetalFX. This replaces the local synthesized depth/luminance reactive mask and motion/jitter overrides; the game's own bias mask remains supported.
+- [The default display resolution docked](../../../docs/reference/services.md#the-default-display-resolution-docked): PR [#3871](https://github.com/seedds/nxnative/pull/3871) makes `oe::GetDefaultDisplayResolution` follow the docked Switch 2 TV tier, matching `vi` and `DM_DISPLAY_RES`. Handheld and Switch 1 resolutions are unchanged. Higher tiers increase GPU work; select 1080p when prioritizing frame rate.
+
+- iPhone gameplay validation: the player confirmed smearing and aliasing are gone with PRs #3870 and #3871 integrated. This is visual acceptance, not a GPU timing measurement.
+
 ## Open
 
-- iPhone 16 Pro Max (`g17p`) device boot, setup screens, gameplay, memory/Jetsam tuning, prewarm seed manifest (`pso_manifest.tsv.gz`), and Phase 3 MTLIO + `bc_packed` cold-texture streaming.
+- iPhone 16 Pro Max (`g17p`) device boot, setup screens, gameplay, memory/Jetsam tuning, and prewarm seed manifest (`pso_manifest.tsv.gz`).

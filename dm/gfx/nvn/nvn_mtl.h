@@ -108,7 +108,3 @@ void mtl_present_wait(uint64_t ticket);   // as in nvn_obj.h: wait until that pr
 int mtl_present_texture_ready(uint64_t ticket, uint64_t copy);   // non-blocking readiness check (copy == 0 checks ticket only)
 int mtl_present_wait_timeout(uint64_t ticket, uint64_t timeout_ns);   // bounded ticket wait: 1 ready, 0 timed out
 void mtl_present_wait_texture(uint64_t ticket, uint64_t copy);   // the next acquire of a presented texture, or a queue finish: with a snapshot (copy, from mtl_present) its copy has run on the GPU, else as mtl_present_wait
-
-// Stage 3 (MTLIO + bc_packed) cold-texture eviction hook: notified outside locks when an idle uploaded texture is evicted
-typedef void (*dm_cold_tex_evict_fn)(uint64_t mem, size_t size, uint32_t mtl_pixel_format, uint32_t w, uint32_t h, uint32_t levels, uint32_t layers);
-void nvn_mtl_set_cold_evict_hook(dm_cold_tex_evict_fn fn);

@@ -64,6 +64,27 @@ int main(void) {
         put(src_a, "payload-A");
         put(src_b, "payload-B-longer");
 
+        // Invalid paths must return errors, not throw NSURL's nil-path exception.
+        const char bad_utf8[] = {'/', 0x04, (char)0xdf, '/', 's', 0};
+        const char *invalid[] = {NULL, "", bad_utf8};
+        for (size_t i = 0; i < sizeof invalid / sizeof invalid[0]; i++) {
+            ss_cloud_id bad_id = {.present = 1};
+            errno = 0;
+            CHECK(front_save_sync_fetch(invalid[i], fetched, &bad_id) == -1 && errno == EINVAL && !bad_id.present,
+                  "invalid cloud fetch path %zu returns EINVAL and clears identity", i);
+            errno = 0;
+            CHECK(front_save_sync_fetch(cf, invalid[i], NULL) == -1 && errno == EINVAL,
+                  "invalid local fetch path %zu returns EINVAL", i);
+            errno = 0;
+            CHECK(front_save_sync_store(src_a, invalid[i], &bad_id) == SS_STORE_ERR && errno == EINVAL,
+                  "invalid cloud store path %zu returns EINVAL", i);
+            errno = 0;
+            CHECK(front_save_sync_store(invalid[i], cf, &bad_id) == SS_STORE_ERR && errno == EINVAL,
+                  "invalid local store path %zu returns EINVAL", i);
+        }
+        CHECK(access(cf, F_OK) == -1 && access(fetched, F_OK) == -1,
+              "invalid paths create neither cloud nor local files");
+
         // 1. Absent fetch returns 0 with present=0; first store creates it; second store with stale absent id is rejected.
         ss_cloud_id id0 = { .present = 1 };
         CHECK(front_save_sync_fetch(cf, fetched, &id0) == 0 && id0.present == 0, "absent fetch returns 0 and clears identity");

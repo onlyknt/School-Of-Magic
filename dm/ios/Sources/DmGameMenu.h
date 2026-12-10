@@ -7,6 +7,8 @@
 extern "C" {
 #endif
 void *dm_game_menu(void);   // GameMenu.swift: a retained UIMenu, rebuilt each time it opens
+int dm_pipeline_enabled(void);   // opt-in profiling build only; does not change launcher settings
+int dm_pipeline_transition_action(int action);   // 0 manual start, 1 observed visible, 2 cancel
 void front_screenshot_take(void);   // front_ios.m: clean async screenshot of the next presented frame → Photos (fallback: DM_ALBUM_DIR / Documents/album)
 int dm_pad_layout(void);   // DmGamepad.m: 0 = 2D, 1 = 3D, 2 = Tap (DM_GAME_PAD_LAYOUT's numbers)
 bool dm_pad_layout_offered(int layout);   // Tap only in handheld mode

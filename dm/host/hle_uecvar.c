@@ -1,42 +1,13 @@
-// Unreal console variables found by their registered names, and the texture streaming pool the profile's ue_texture_pool raises.
+// Unreal console variables found by their registered names: opt-in rendering overrides and the texture streaming pool the profile's ue_texture_pool raises.
 // The rewriter finds each TAutoConsoleVariable the host may write in main (dm/tools/ue_cvar.py: its static constructor's registration, in any Unreal 4 / 5 build) and names it in main's
 // fixups (UE_CVAR:<name>); the object holds at +0x10 the pointer to the variable's value, the game thread's copy, then the render thread's. Called on every present (hle_nvn.c)
 #include "hle.h"
-#include <math.h>
 #include <mach/mach.h>
 #include <TargetConditionals.h>
+#include <ctype.h>
+#include <math.h>
 
 static int rd(uint64_t a, void *out, size_t n) { vm_size_t got = 0; return a >= 0x1000 && vm_read_overwrite(mach_task_self(), (vm_address_t)a, n, (vm_address_t)out, &got) == KERN_SUCCESS && got == n; }
-
-static uint8_t *ue_main_base(void) {
-    for (int i = 0; i < g_nmod; i++) if (!strcmp(g_mod[i].name, "main")) return g_mod[i].base;
-    return NULL;
-}
-
-static void ue_cvar_write_i32(uint8_t *base, uint64_t off, int32_t target, const char *name, const char *src, int *nlog) {
-    uint64_t val = 0;
-    if (!off || !base || !rd((uint64_t)(uintptr_t)(base + off + 0x10), &val, sizeof val) || !val) return;
-    for (int c = 0; c < 2; c++) {
-        int32_t cur, *p = (int32_t *)(uintptr_t)(val + 4 * (uint64_t)c);
-        if (!rd((uint64_t)(uintptr_t)p, &cur, sizeof cur) || cur == target) continue;
-        uint32_t bits; memcpy(&bits, &target, sizeof bits);
-        dm_guest_write_prepare(p, sizeof *p); __atomic_store_n((uint32_t *)p, bits, __ATOMIC_RELAXED);
-        if (*nlog < 8) { (*nlog)++; LOG("main: Unreal %s (%s thread) %d → %d (%s)", name, c ? "render" : "game", cur, target, src); }
-    }
-}
-
-static void ue_cvar_write_f32(uint8_t *base, uint64_t off, float target, int cap_only, const char *name, const char *src, int *nlog) {
-    uint64_t val = 0;
-    if (!off || !base || !rd((uint64_t)(uintptr_t)(base + off + 0x10), &val, sizeof val) || !val) return;
-    for (int c = 0; c < 2; c++) {
-        float cur, *p = (float *)(uintptr_t)(val + 4 * (uint64_t)c);
-        if (!rd((uint64_t)(uintptr_t)p, &cur, sizeof cur)) continue;
-        if (cap_only ? !(cur > target + 0.01f) : !(fabsf(cur - target) > 0.01f)) continue;
-        uint32_t bits; memcpy(&bits, &target, sizeof bits);
-        dm_guest_write_prepare(p, sizeof *p); __atomic_store_n((uint32_t *)p, bits, __ATOMIC_RELAXED);
-        if (*nlog < 8) { (*nlog)++; LOG("main: Unreal %s (%s thread) %.1f → %.1f (%s)", name, c ? "render" : "game", cur, target, src); }
-    }
-}
 
 // main's offset of the TAutoConsoleVariable registered under `name`, 0 if the rewriter found none (not an Unreal main, not one of ue_cvar.py's NAMES, or registered at two objects)
 uint64_t dm_ue_cvar(const char *name) {
@@ -45,66 +16,88 @@ uint64_t dm_ue_cvar(const char *name) {
     return 0;
 }
 
+// These are value overrides, not scalability-group commands: no console callbacks or sinks are invoked.
+// In particular, density changes may need a new scene / foliage rebuild, and only density-scalable foliage participates.
+// Unset or "default" leaves the game's value untouched; zero is a real override where allowed. Read once at the first present.
+// Values have two 32-bit copies, like the texture pool below. Float variables must be written as IEEE float bits, not integers.
+typedef struct {
+    const char *env, *name;
+    double min, max;
+    int integer, enabled, nlog;
+    uint64_t off;
+    uint32_t bits;
+} ue_render_override;
+static ue_render_override g_ue_render[] = {
+    {.env = "DM_UE_VIEW_DISTANCE_SCALE", .name = "r.ViewDistanceScale", .min = 0, .max = 10},
+    {.env = "DM_UE_FOLIAGE_DENSITY_SCALE", .name = "foliage.DensityScale", .min = 0, .max = 1},
+    {.env = "DM_UE_FOLIAGE_LOD_DISTANCE_SCALE", .name = "foliage.LODDistanceScale", .min = 0.01, .max = 10},
+    {.env = "DM_UE_STATIC_MESH_LOD_DISTANCE_SCALE", .name = "r.StaticMeshLODDistanceScale", .min = 0.01, .max = 10},
+    {.env = "DM_UE_SHADOW_QUALITY", .name = "r.ShadowQuality", .min = 0, .max = 5, .integer = 1},
+    {.env = "DM_UE_SHADOW_DISTANCE_SCALE", .name = "r.Shadow.DistanceScale", .min = 0, .max = 10},
+};
+static void ue_render_tick(void) {
+    static int initialized, active;
+    if (!initialized) {
+        initialized = 1;
+        for (size_t i = 0; i < sizeof g_ue_render / sizeof *g_ue_render; i++) {
+            ue_render_override *o = &g_ue_render[i];
+            const char *e = getenv(o->env);
+            if (!e || !strcmp(e, "default")) continue;
+            char *end;
+            errno = 0;
+            double v = strtod(e, &end);
+            int empty = end == e;
+            while (isspace((unsigned char)*end)) end++;
+            if (empty || *end || errno || !isfinite(v) || v < o->min || v > o->max || (o->integer && v != (int32_t)v)) {
+                LOG("[RED] %s: expected %s in [%g, %g] or default; override ignored", o->env, o->integer ? "an integer" : "a finite number", o->min, o->max);
+                continue;
+            }
+            o->off = dm_ue_cvar(o->name);
+            if (!o->off) {
+                LOG("[RED] %s: Unreal %s not found in main's fixups; rewrite main with the updated ue_cvar.py; override ignored", o->env, o->name);
+                continue;
+            }
+            if (o->integer) o->bits = (uint32_t)(int32_t)v;
+            else { float f = (float)v; memcpy(&o->bits, &f, sizeof f); }
+            o->enabled = 1; active = 1;
+            LOG("main: Unreal %s at main+%#llx, override %g (%s)", o->name, (unsigned long long)o->off, v, o->env);
+        }
+    }
+    if (!active) return;
+    module_t *m = NULL;
+    for (int i = 0; i < g_nmod; i++) if (!strcmp(g_mod[i].name, "main")) { m = &g_mod[i]; break; }
+    if (!m || !m->base) return;
+    for (size_t i = 0; i < sizeof g_ue_render / sizeof *g_ue_render; i++) {
+        ue_render_override *o = &g_ue_render[i];
+        uint64_t val;
+        if (!o->enabled) continue;
+        // Refuse a malformed fixup before reading the object's value pointer. The object may not be constructed yet.
+        if (o->off > m->size || m->size - o->off < 0x10 + sizeof val ||
+            !rd((uint64_t)(uintptr_t)(m->base + o->off + 0x10), &val, sizeof val) || !val ||
+            val % sizeof(uint32_t) || val > UINT64_MAX - 2 * sizeof(uint32_t)) continue;
+        for (int c = 0; c < 2; c++) {
+            uint32_t cur, *p = (uint32_t *)(uintptr_t)(val + c * sizeof(uint32_t));
+            if (!rd((uint64_t)(uintptr_t)p, &cur, sizeof cur) || cur == o->bits) continue;
+            dm_guest_write_prepare(p, sizeof *p); __atomic_store_n(p, o->bits, __ATOMIC_RELAXED);
+            if (o->nlog < 4) {
+                double before, after;
+                if (o->integer) { before = (int32_t)cur; after = (int32_t)o->bits; }
+                else { float a, b; memcpy(&a, &cur, sizeof a); memcpy(&b, &o->bits, sizeof b); before = a; after = b; }
+                o->nlog++;
+                LOG("main: Unreal %s (%s thread) %g → %g (%s)", o->name, c ? "render" : "game", before, after, o->env);
+            }
+        }
+    }
+}
+
 // ue_texture_pool: r.Streaming.PoolSize, the megabytes Unreal's texture streamer keeps resident; past it the streamer drops the top mips of the textures in view. The game's
 // device profile sets it (DRAGON QUEST VII Reimagined: 200 on the Switch, 1000 on Windows) and the streaming manager reads it again whenever it changes. The host raises a smaller
 // value the game sets to the target, whenever the game sets it back; a larger one, or -1 (no pool size: the engine sizes its pool otherwise), stays. The profile key applies on the
 // Mac; on iOS only DM_UE_TEXTURE_POOL turns it on (Documents/env.txt), until an iPhone run shows the memory fits. DM_UE_TEXTURE_POOL=0 leaves the game's value.
 // DM_UE_TEXTURE_POOL_MAX caps r.Streaming.PoolSize from above (clamping larger or -1 values down to the cap) to keep Unreal's streaming pool within tight device memory limits.
 void dm_ue_cvar_tick(void) {
+    ue_render_tick();
     static int state = -1, target, cap, nlog; static uint64_t obj_off; static const char *src, *csrc;
-    static int gfx_init, dyn_set, dyn_val, dlss_set, dlss_val, rs_set, nlog_gfx;
-    static float rs_pct;
-    static uint64_t off_dyn, off_min_pct, off_max_pct, off_pct, off_dlss;
-
-    if (!gfx_init) {
-        gfx_init = 1;
-        const char *dr = getenv("DM_DYNAMIC_RESOLUTION");
-        if (dr && (!strcmp(dr, "0") || !strcmp(dr, "1"))) {
-            off_dyn = dm_ue_cvar("r.DynamicRes.OperationMode");
-            if (off_dyn) {
-                dyn_set = 1; dyn_val = atoi(dr);
-                LOG("main: Unreal r.DynamicRes.OperationMode at main+%#llx → %d (DM_DYNAMIC_RESOLUTION)", (unsigned long long)off_dyn, dyn_val);
-            }
-        }
-        const char *rs = getenv("DM_RENDER_SCALE");
-        if (rs) {
-            char *end; float sc = strtof(rs, &end);
-            if (end != rs && !*end && sc >= 0.5f && sc < 0.99f) {
-                off_pct = dm_ue_cvar("r.ScreenPercentage");
-                off_min_pct = dm_ue_cvar("r.DynamicRes.MinScreenPercentage");
-                off_max_pct = dm_ue_cvar("r.DynamicRes.MaxScreenPercentage");
-                if (off_pct || off_min_pct || off_max_pct) {
-                    rs_set = 1; rs_pct = sc * 100.0f;
-                    LOG("main: Unreal render scale → %.0f%% (DM_RENDER_SCALE)", rs_pct);
-                }
-            }
-        }
-        const char *dl = getenv("DM_UE_DLSS");
-        if (dl && (!strcmp(dl, "0") || !strcmp(dl, "1"))) {
-            off_dlss = dm_ue_cvar("r.NGX.DLSS.Enable");
-            if (off_dlss) {
-                dlss_set = 1; dlss_val = atoi(dl);
-                LOG("main: Unreal r.NGX.DLSS.Enable at main+%#llx → %d (DM_UE_DLSS)", (unsigned long long)off_dlss, dlss_val);
-            }
-        }
-    }
-
-    uint8_t *base = ue_main_base();
-    if (base) {
-        if (dyn_set) ue_cvar_write_i32(base, off_dyn, dyn_val, "r.DynamicRes.OperationMode", "DM_DYNAMIC_RESOLUTION", &nlog_gfx);
-        if (dlss_set) ue_cvar_write_i32(base, off_dlss, dlss_val, "r.NGX.DLSS.Enable", "DM_UE_DLSS", &nlog_gfx);
-        if (rs_set) {
-            int drs_on = dyn_set && dyn_val == 1;
-            if (!drs_on) {
-                ue_cvar_write_f32(base, off_pct, rs_pct, 0, "r.ScreenPercentage", "DM_RENDER_SCALE", &nlog_gfx);
-                ue_cvar_write_f32(base, off_min_pct, rs_pct, 0, "r.DynamicRes.MinScreenPercentage", "DM_RENDER_SCALE", &nlog_gfx);
-                ue_cvar_write_f32(base, off_max_pct, rs_pct, 0, "r.DynamicRes.MaxScreenPercentage", "DM_RENDER_SCALE", &nlog_gfx);
-            } else {
-                ue_cvar_write_f32(base, off_max_pct, rs_pct, 1, "r.DynamicRes.MaxScreenPercentage", "DM_RENDER_SCALE", &nlog_gfx);
-            }
-        }
-    }
-
     if (!state) return;
     if (state < 0) {
         state = 0;
@@ -121,6 +114,8 @@ void dm_ue_cvar_tick(void) {
         else LOG("main: Unreal r.Streaming.PoolSize at main+%#llx, raised to %d MB (%s)", (unsigned long long)obj_off, target, src);
         state = 1;
     }
+    uint8_t *base = NULL;
+    for (int i = 0; i < g_nmod; i++) if (!strcmp(g_mod[i].name, "main")) base = g_mod[i].base;
     uint64_t val;
     if (!base || !rd((uint64_t)(uintptr_t)(base + obj_off + 0x10), &val, sizeof val) || !val) return;   // not created yet
     for (int c = 0; c < 2; c++) {
@@ -130,8 +125,7 @@ void dm_ue_cvar_tick(void) {
             dm_guest_write_prepare(p, sizeof *p); __atomic_store_n(p, cap, __ATOMIC_RELAXED);
             if (nlog < 8) { nlog++; LOG("main: Unreal r.Streaming.PoolSize (%s thread) %d → %d MB (%s)", c ? "render" : "game", cur, cap, csrc); }
         } else if (target > 0 && cur > 0 && cur < target) {
-            uint32_t bits; memcpy(&bits, &target, sizeof bits);
-        dm_guest_write_prepare(p, sizeof *p); __atomic_store_n((uint32_t *)p, bits, __ATOMIC_RELAXED);
+            dm_guest_write_prepare(p, sizeof *p); __atomic_store_n(p, target, __ATOMIC_RELAXED);
             if (nlog < 8) { nlog++; LOG("main: Unreal r.Streaming.PoolSize (%s thread) %d → %d MB (%s)", c ? "render" : "game", cur, target, src); }
         }
     }

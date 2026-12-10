@@ -21,11 +21,6 @@ static uint64_t entry(int id_, uint64_t *dummy) {   // the pool table's entry fo
     os_unfair_lock_unlock(&g_rmu); finish();
     return v;
 }
-static unsigned g_hook_calls; static uint64_t g_hook_mem, g_hook_size; static uint32_t g_hook_w, g_hook_h;
-static void test_cold_hook(uint64_t mem, size_t size, uint32_t fmt, uint32_t w, uint32_t h, uint32_t levels, uint32_t layers) {
-    (void)fmt; (void)levels; (void)layers;
-    g_hook_calls++; g_hook_mem = mem; g_hook_size = size; g_hook_w = w; g_hook_h = h;
-}
 int main(void) { @autoreleasepool {
     mtl_init();
     g_tu_manual = 1; g_tu_now = 1000;
@@ -134,20 +129,17 @@ int main(void) { @autoreleasepool {
     pthread_mutex_lock(&g_smu); char why[256] = ""; int ok = own_check_locked(why, sizeof why); pthread_mutex_unlock(&g_smu);
     CHECK("resource owner invariants hold", ok);
     if (!ok) fprintf(stderr, "own_check_locked: %s\n", why);
-    // Cold-texture eviction hook & budgeted oldest-first eviction (pkg_evict_idle_budget)
+    // Budgeted oldest-first eviction (pkg_evict_idle_budget)
     ((uint32_t *)g_seen_buf.contents)[ID0 / 32] |= 1u << (ID0 % 32);
-    CHECK("reloaded for budgeted hook check", entry(ID0, NULL) != dummy && [tex_get(t[0].serial) isKindOfClass:[NvPkg class]]);
+    CHECK("reloaded for budgeted eviction check", entry(ID0, NULL) != dummy && [tex_get(t[0].serial) isKindOfClass:[NvPkg class]]);
     os_unfair_lock_lock(&g_rmu); seen_stamp_used(g_tu_now, 1); os_unfair_lock_unlock(&g_rmu);
     g_tu_now += 100;
     for (int i = 0; i < NT; i++) {
         uint32_t ts = i == 0 ? g_tu_now - 90 : (i == 1 ? g_tu_now - 50 : g_tu_now);
         g_treg[ID0 + i].used = ts; NvPkg *p = tex_get(t[i].serial); if (p) p->used_tu = ts;
     }
-    g_hook_calls = 0; g_hook_mem = 0; g_hook_size = 0; g_hook_w = 0; g_hook_h = 0;
-    nvn_mtl_set_cold_evict_hook(test_cold_hook);
     unsigned b_n = 0; uint64_t b_bytes = pkg_evict_idle_budget(&b_n, 80, 1);
-    nvn_mtl_set_cold_evict_hook(NULL);
-    CHECK("budgeted oldest-first evicts only the oldest eligible pkg and fires hook", b_n == 1 && b_bytes > 0 && tex_get(t[0].serial) == nil && tex_get(t[1].serial) != nil && g_hook_calls == 1 && g_hook_mem == (uint64_t)(uintptr_t)t[0].mem && g_hook_w == 256 && g_hook_h == 256);
+    CHECK("budgeted oldest-first evicts only the oldest eligible pkg", b_n == 1 && b_bytes > 0 && tex_get(t[0].serial) == nil && tex_get(t[1].serial) != nil);
 
     // <= 64 KB packaged texture allocated from an MTLHeapTypeAutomatic small-texture heap must still be evictable by pkg_evict_idle
     {
@@ -233,13 +225,10 @@ int main(void) { @autoreleasepool {
         pk0->stored_missed = 1;
         unsigned n_miss = 0; uint64_t b_miss = pkg_evict_idle_budget(&n_miss, PKG_IDLE_DS, 0);
         CHECK("NvPkg with stored_missed is not evicted", n_miss == 0 && b_miss == 0 && tex_get(t[0].serial) != nil);
-        // Once !stored_missed and stored_fence <= g_done: MUST evict and fire cold evict hook
+        // Once !stored_missed and stored_fence <= g_done: MUST evict
         pk0->stored_missed = 0; pk0 = nil;
-        g_hook_calls = 0; g_hook_mem = 0; g_hook_size = 0; g_hook_w = 0; g_hook_h = 0;
-        nvn_mtl_set_cold_evict_hook(test_cold_hook);
         unsigned n_sync = 0; uint64_t b_sync = pkg_evict_idle_budget(&n_sync, PKG_IDLE_DS, 0);
-        nvn_mtl_set_cold_evict_hook(NULL);
-        CHECK("gsb_swz-synced NvPkg is evicted and triggers cold_evict_hook", n_sync == 1 && b_sync > 0 && tex_get(t[0].serial) == nil && g_hook_calls == 1 && g_hook_mem == (uint64_t)(uintptr_t)t[0].mem && g_hook_w == 256 && g_hook_h == 256);
+        CHECK("gsb_swz-synced NvPkg is evicted", n_sync == 1 && b_sync > 0 && tex_get(t[0].serial) == nil);
         CHECK("synced gws_span retired on eviction so future reload is not poisoned", !gws_owned((uintptr_t)t[0].mem, (uintptr_t)t[0].mem + t[0].L.size));
     }
 

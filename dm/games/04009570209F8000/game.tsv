@@ -45,8 +45,6 @@ pso_mtl4	on
 draw_barriers	game
 # SwitchDeviceProfiles.ini sets rhi.syncinterval=2; ue_cvar.py finds t.MaxFPS (main+0xa96fcf8) and rhi.SyncInterval (main+0xa7c92a8).
 fps_target	60
-# 720p docked, 540p handheld base for DM_RENDER_SCALE (r.ScreenPercentage / r.DynamicRes.*).
-render_base	1280x720 960x540
 
 # ---- Shader split ----
 # Unencrypted UE4 v11 paks (pakchunk0/9/10-Switch.pak) hold ShaderArchive-Global-SF_GLSL_SWITCH.ushaderbytecode and ShaderArchive-Phoenix_Chunk{0,9,10}-SF_GLSL_SWITCH.ushaderbytecode (Oodle/Zlib).

@@ -12,11 +12,24 @@
 
 #define MATERIALIZE_S 60   // the longest a fetch waits for a listed iCloud item to download: the launcher's report (SaveSyncReport.waitMs); the host stops waiting sooner at the mount (FETCH_MS)
 
+// Boxing a malformed UTF-8 C string produces nil; NSURL throws on that nil
+// instead of returning an I/O error. Refuse it before entering Foundation.
+static NSString *checked_path(const char *path) {
+    NSString *s = path && *path ? [NSString stringWithUTF8String:path] : nil;
+    if (!s) {
+        fprintf(stderr, "[dm] [RED] save sync: invalid path (null, empty, or non-UTF-8); operation skipped\n");
+        errno = EINVAL;
+    }
+    return s;
+}
+
 int front_save_sync_fetch(const char *cloud, const char *local, ss_cloud_id *id) {
     @autoreleasepool {
         if (id) memset(id, 0, sizeof *id);
+        NSString *cloudPath = checked_path(cloud);
+        if (!cloudPath || !checked_path(local)) return -1;
         NSFileManager *fm = [NSFileManager new];
-        NSURL *src = [NSURL fileURLWithPath:@(cloud)];
+        NSURL *src = [NSURL fileURLWithPath:cloudPath];
         // Not there, not even as the placeholder iCloud lists for a file it has not downloaded (.<name>.icloud): no save in the cloud yet
         NSString *placeholder = [src.URLByDeletingLastPathComponent URLByAppendingPathComponent:[NSString stringWithFormat:@".%@.icloud", src.lastPathComponent]].path;
         struct stat st;
@@ -63,7 +76,9 @@ int front_save_sync_fetch(const char *cloud, const char *local, ss_cloud_id *id)
 
 int front_save_sync_store(const char *local, const char *cloud, const ss_cloud_id *expected) {
     @autoreleasepool {
-        NSURL *dst = [NSURL fileURLWithPath:@(cloud)];
+        NSString *cloudPath = checked_path(cloud);
+        if (!cloudPath || !checked_path(local)) return SS_STORE_ERR;
+        NSURL *dst = [NSURL fileURLWithPath:cloudPath];
         __block int r = SS_STORE_ERR;
         __block int saved_errno = 0;
         NSError *error = nil;
@@ -84,7 +99,9 @@ int front_save_sync_store(const char *local, const char *cloud, const ss_cloud_i
 void front_save_backup_exclude(const char *dir) {
 #if !TARGET_OS_OSX
     @autoreleasepool {
-        NSURL *u = [NSURL fileURLWithPath:@(dir) isDirectory:YES];
+        NSString *dirPath = checked_path(dir);
+        if (!dirPath) return;
+        NSURL *u = [NSURL fileURLWithPath:dirPath isDirectory:YES];
         NSError *e = nil;
         if (![u setResourceValue:@YES forKey:NSURLIsExcludedFromBackupKey error:&e])
             fprintf(stderr, "[dm] save backup: %s could not be excluded from device backup: %s\n",

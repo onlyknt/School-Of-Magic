@@ -5,6 +5,10 @@
 #import <MetalFX/MetalFX.h>
 #undef I   // MetalFX brings in <complex.h>, whose I (the imaginary unit) would shadow the local tables named I below
 #include "../../host/telemetry.h"
+#define DM_PIPELINE_METAL_IMPLEMENTATION
+#include "../../host/pipeline_telemetry.h"
+#include "../../host/pipeline_telemetry_fallbacks.inc"
+#define PIPELINE_RESULT(span, result) do { atomic_fetch_add_explicit((result) ? &g_pipeline_pso_ok : &g_pipeline_pso_fail, 1, memory_order_relaxed); (span).value = (result) != nil; (span).status = (result) ? "ok" : "failed"; dm_pipeline_scope_end(&(span)); } while (0)
 __attribute__((weak)) void dm_telemetry_log_startup(void *mtl_device) { (void)mtl_device; }
 __attribute__((weak)) void dm_telemetry_phase(dm_phase_id p, const char *detail) { (void)p; (void)detail; }
 #import <ImageIO/ImageIO.h>
@@ -38,7 +42,6 @@ __asm__(".linker_option \"-lz\"");   // system libz: reads compressed pso_manife
 #include "../tex/nvn_fmt_mtl.h"
 #include "../tex/nvn_deswizzle.h"
 #include "../tex/nvn_deswizzle_gpu.h"
-#import "../tex/dm_cold_tex.h"
 #include "nvn_builtin.h"
 #include "host_msl.h"
 #include "nvn_dirty.h"
@@ -89,6 +92,13 @@ static uint64_t c2_handle(int stage, unsigned b);   // the handle c2 holds at by
 #include <time.h>
 #include <unistd.h>
 #include <stdatomic.h>
+static _Atomic uint64_t g_pipeline_pso_ok, g_pipeline_pso_fail, g_pipeline_arch_hit, g_pipeline_arch_miss;
+void dm_pipeline_pso_snapshot(uint64_t values[4]) {
+    values[0] = atomic_load_explicit(&g_pipeline_pso_ok, memory_order_relaxed);
+    values[1] = atomic_load_explicit(&g_pipeline_pso_fail, memory_order_relaxed);
+    values[2] = atomic_load_explicit(&g_pipeline_arch_hit, memory_order_relaxed);
+    values[3] = atomic_load_explicit(&g_pipeline_arch_miss, memory_order_relaxed);
+}
 #include <errno.h>
 #include <execinfo.h>
 #include <os/lock.h>
@@ -128,6 +138,7 @@ static id missing_pipeline_function(NSString *stage, NSError **out) {
     return nil;
 }
 static id<MTLComputePipelineState> dev_cps_tg(id<MTLFunction> f, int tg_mult32, NSError **out) {
+    DM_PIPELINE_SCOPE(pso_span, DM_PIPELINE_PSO, "device-compute-create", 0);
     if (!f) return missing_pipeline_function(@"compute", out);
     plain_compile_begin(); NSError *e = nil; id ps = nil;
     if (tg_mult32) {
@@ -138,19 +149,22 @@ static id<MTLComputePipelineState> dev_cps_tg(id<MTLFunction> f, int tg_mult32, 
     } else {
         ps = [g_dev newComputePipelineStateWithFunction:f error:&e];
     }
+    PIPELINE_RESULT(pso_span, ps);
     return compile_done(ps, e, out);
 }
 static id<MTLComputePipelineState> dev_cps(id<MTLFunction> f, NSError **out) { return dev_cps_tg(f, 0, out); }
 static id<MTLRenderPipelineState> dev_rps(MTLRenderPipelineDescriptor *d, NSError **out) {
     if (!d.vertexFunction) return missing_pipeline_function(@"vertex", out);
-    plain_compile_begin(); NSError *e = nil; id ps = [g_dev newRenderPipelineStateWithDescriptor:d error:&e]; return compile_done(ps, e, out);
+    DM_PIPELINE_SCOPE(pso_span, DM_PIPELINE_PSO, "device-render-create", 0);
+    plain_compile_begin(); NSError *e = nil; id ps = [g_dev newRenderPipelineStateWithDescriptor:d error:&e]; PIPELINE_RESULT(pso_span, ps); return compile_done(ps, e, out);
 }
 static id<MTLRenderPipelineState> dev_mps(MTLMeshRenderPipelineDescriptor *d, NSError **out) {
     // A mesh pipeline requires a fragment function even for depth-only rendering (mtk_nop_fragment).
     // Return a normal build failure if a required function could not be loaded or compiled.
     if (!d.meshFunction) return missing_pipeline_function(@"mesh", out);
     if (!d.fragmentFunction) return missing_pipeline_function(@"mesh fragment", out);
-    plain_compile_begin(); NSError *e = nil; id ps = [g_dev newRenderPipelineStateWithMeshDescriptor:d options:MTLPipelineOptionNone reflection:nil error:&e]; return compile_done(ps, e, out);
+    DM_PIPELINE_SCOPE(pso_span, DM_PIPELINE_PSO, "device-mesh-create", 0);
+    plain_compile_begin(); NSError *e = nil; id ps = [g_dev newRenderPipelineStateWithMeshDescriptor:d options:MTLPipelineOptionNone reflection:nil error:&e]; PIPELINE_RESULT(pso_span, ps); return compile_done(ps, e, out);
 }
 static id<MTLFunction> dev_fn(id<MTLLibrary> lib, NSString *name, MTLFunctionConstantValues *cv, NSError **out) {
     plain_compile_begin(); NSError *e = nil; id f = [lib newFunctionWithName:name constantValues:cv error:&e]; return compile_done(f, e, out);
@@ -203,9 +217,6 @@ enum { ALLOC_SHARE = 64 };   // submissions one allocator serves before the next
 enum { SUB_FLIGHT_MAX = ALLOC_MAX * ALLOC_SHARE };
 static id<MTL4CommandAllocator> g_alloc4[ALLOC_MAX]; static int g_alloc_n, g_alloc_cur;   // Command allocator pool of the main submission: at start pick one the GPU has finished with, create a new one if there is none (wait only at the cap)
 static id<MTL4CommandAllocator> g_up_alloc4[3];
-static id<MTLIOCommandBuffer> g_up_io_cb;
-static id<MTLSharedEvent> g_up_io_ev[3];
-static uint64_t g_up_io_val[3];
 // Present allocators by ticket % 3; 3 to 5 for the pictures frame generation shows after their generated frames (g_fg_owe, made at the first), which would otherwise take
 // the allocator their generated frame took one tick before and wait on the display link thread until the GPU has run it (present_now)
 static id<MTL4CommandAllocator> g_present_alloc4[6];
@@ -1747,8 +1758,6 @@ static void mtl_init_once(void) {
     g_keep = [NSMutableArray array];
     { NSError *hce = nil; g_host_comp4 = [g_dev newCompilerWithDescriptor:[MTL4CompilerDescriptor new] error:&hce]; }
     g_nvn_deswz_gpu = nvn_deswz_gpu_init_m4(g_dev, g_host_comp4) == 0;
-    dm_cold_tex_init(g_dev, g_host_comp4);
-    for (int i = 0; i < 3; i++) g_up_io_ev[i] = [g_dev newSharedEvent];
     dm_res_report_register(mtl_res_counts);
     if (!g_nvn_deswz_gpu) MLOG("[RED] GPU deswizzle init failed; swizzled textures fall back to the CPU");
     MLOG("Metal device %s", g_dev.name.UTF8String);
@@ -2018,15 +2027,11 @@ static int prun_notes_take(uint64_t *seen, uint64_t (*out)[2], const void **bufs
 // and a new pool at the same address wrapped it again. Engage's title demo cycles scenes; GPU allocated grew to 5.4 GB and resident memory to 3.6 GB in 850 s.
 // In an autorelease pool of its caller's: this runs on the guest thread that finalizes the pool, whose implicit pool never drains, and adding to the weak table g_dead_pools left the buffer
 // autoreleased there, so every finalized pool buffer stayed alive for good (Ghost Trick: Phantom Detective, 125 buffers and 6.6 GB of GPU allocations 300 frames into the boot, 0 with the pool)
-static void pool_take_out(const void *mem, NSMutableArray<id<MTLBuffer>> *gone, int record_run, uint64_t *inv_lo, uint64_t *inv_hi) {   // caller holds g_mu
+static void pool_take_out(const void *mem, NSMutableArray<id<MTLBuffer>> *gone, int record_run) {   // caller holds g_mu
     as_drop_pool(mem);
-    if (inv_lo) *inv_lo = UINT64_MAX;
-    if (inv_hi) *inv_hi = 0;
     int bg = -1, noted = 0; for (int k = 0; k < g_nbig; k++) if (g_big[k].mem == mem) bg = k;
     for (int i = 0; i < g_npool; i++)
         if (g_pools[i].key == mem) { id<MTLBuffer> b = g_pools[i].buf;
-            if (inv_lo && g_pools[i].lo < *inv_lo) *inv_lo = g_pools[i].lo;
-            if (inv_hi && g_pools[i].hi > *inv_hi) *inv_hi = g_pools[i].hi;
             if (record_run) { prun_note_locked(g_pools[i].lo, g_pools[i].hi, b); noted = 1; }
             if (b) {
                 [g_keep removeObject:b]; [gone addObject:b]; if (g_pools[i].res) g_pool_res_n--;
@@ -2038,8 +2043,6 @@ static void pool_take_out(const void *mem, NSMutableArray<id<MTLBuffer>> *gone, 
             if (bg < 0) break;   // a large pool has an entry per chunk
             i--; }
     if (bg >= 0) {
-        if (inv_lo && g_big[bg].lo < *inv_lo) *inv_lo = g_big[bg].lo;
-        if (inv_hi && g_big[bg].hi > *inv_hi) *inv_hi = g_big[bg].hi;
         if (record_run) {
             for (id<MTLBuffer> o in g_big[bg].old) { prun_note_locked(g_big[bg].lo, g_big[bg].hi, o); noted = 1; }
             if (!noted) prun_note_locked(g_big[bg].lo, g_big[bg].hi, nil);
@@ -2064,12 +2067,10 @@ static void pool_gone_release(NSMutableArray<id<MTLBuffer>> *gone) {   // caller
 }
 void mtl_pool_del(const void *mem) {
     reg_bump(-1, REG_POOL);
-    uint64_t lo = UINT64_MAX, hi = 0;
     @autoreleasepool {
     NSMutableArray<id<MTLBuffer>> *gone = [NSMutableArray array];
-    pthread_mutex_lock(&g_mu); pool_take_out(mem, gone, 0, &lo, &hi); pool_gone_release(gone); pthread_mutex_unlock(&g_mu);
+    pthread_mutex_lock(&g_mu); pool_take_out(mem, gone, 0); pool_gone_release(gone); pthread_mutex_unlock(&g_mu);
     }
-    if (lo < hi) dm_cold_tex_invalidate_range(lo, hi);
 }
 // Pools that take the place of others, in one step under g_mu: a lookup finds the old ones or the new ones, never neither. A sparse pool's mapped run is a pool of its own, replaced
 // whenever a mapping joins it to its neighbours or an unmap splits it (hle_nvn.c vrun_set), on the game's thread while the replay looks addresses up on its own. Removed and then
@@ -2080,20 +2081,14 @@ void mtl_pool_replace(const void *const *del, int ndel, const void *const *add, 
     pool_new *n = nadd ? (pool_new *)calloc((size_t)nadd, sizeof *n) : NULL; if (nadd && !n) MDIE("pool replacement");
     for (int i = 0; i < nadd; i++) pool_new_prep(&n[i], add[i], size[i], 1);
     reg_bump(-1, REG_POOL);
-    uint64_t inv_lo = UINT64_MAX, inv_hi = 0;
     @autoreleasepool {
     NSMutableArray<id<MTLBuffer>> *gone = [NSMutableArray array];
     pthread_mutex_lock(&g_mu);
-    for (int i = 0; i < ndel; i++) {
-        uint64_t lo, hi;
-        pool_take_out(del[i], gone, 1, &lo, &hi);
-        if (lo < hi) { if (lo < inv_lo) inv_lo = lo; if (hi > inv_hi) inv_hi = hi; }
-    }
+    for (int i = 0; i < ndel; i++) pool_take_out(del[i], gone, 1);
     for (int i = 0; i < nadd; i++) pool_new_put(&n[i]);
     pool_gone_release(gone);
     pthread_mutex_unlock(&g_mu);
     }
-    if (inv_lo < inv_hi) dm_cold_tex_invalidate_range(inv_lo, inv_hi);
     for (int i = 0; i < nadd; i++) n[i].buf = nil;   // release the references before the memory goes (a strong member of a calloc'd array)
     free(n);
     reg_bump(-1, REG_POOL);
@@ -4706,7 +4701,7 @@ int mtl_tex_init_gl(tex_t *t, uint32_t name) {
 // used_tu: g_tu_now at its last resolution outside a pool walk (tex_mtl_); mem / size: its storage (pkg_evict_idle). spare_t: when the spare became one (spare_trim)
 typedef struct vc_set vc_set;
 static void vc_set_free(void *p);
-@interface NvPkg : NSObject { @public id<MTLTexture> tex, spare, view; vc_set *tex_views, *sample_views; uint64_t stamp, seen, hash, spare_fence, spare_t, vgen, vseen, sub, own, lost_gen, size, movie_gen, stored_fence, stored_gws, volatile_fence, volatile_bytes; uintptr_t mem; const void *pool; uint32_t used_tu; const void *span; int sparse, vbase, part; uint8_t *edge[2]; uint32_t edge_n[2], stored; uint8_t stored_missed, volatile_state, spare_vol, has_cold_desc; id ps; id<MTLBuffer> eb; uint64_t *ph, up_frame, up_sub; uint32_t nph, missed; nvn_texdesc cold_desc; } @end   // hash: full hash of the uploaded content under DM_NVN_DIRTYCHECK; span: its tracked range (nvn_dirty_span, NULL = untracked);
+@interface NvPkg : NSObject { @public id<MTLTexture> tex, spare, view; vc_set *tex_views, *sample_views; uint64_t stamp, seen, hash, spare_fence, spare_t, vgen, vseen, sub, own, lost_gen, size, movie_gen, stored_fence, stored_gws, volatile_fence, volatile_bytes; uintptr_t mem; const void *pool; uint32_t used_tu; const void *span; int sparse, vbase, part; uint8_t *edge[2]; uint32_t edge_n[2], stored; uint8_t stored_missed, volatile_state, spare_vol; id ps; id<MTLBuffer> eb; uint64_t *ph, up_frame, up_sub; uint32_t nph, missed; } @end   // hash: full hash of the uploaded content under DM_NVN_DIRTYCHECK; span: its tracked range (nvn_dirty_span, NULL = untracked);
 // sparse: in a sparse virtual pool, read through its page table (hle_nvn.c nvn_sparse_*), vgen the page table's generation at the upload and vseen at the last look; view: what it is bound as (sparse_view)
 // ps: its placement sparse texture (NvSparse, sparse_make), which tex is: mapped and uploaded tile by tile (sparse_sync)
 // edge: the uploaded bytes of the storage's first and last host pages where other data shares them (pkg_edges_take); in eb from the first GPU store into its storage on (pkg_edges_gpu),
@@ -4838,7 +4833,6 @@ void mtl_alias_drop_pool(const void *pool) {
     movie_tex_drop_pool(pool);
     gws_drop_pool(pool);
     ua_drop_pool(pool);
-    dm_cold_tex_invalidate_pool(pool);
 }
 // A packaged texture's entries hold the package, and once the GPU has written over its storage, its texture itself (cpu_unc_drop): both are the package's
 void own_hook_parts(id o, void (^add)(id part)) { if (![o isKindOfClass:[NvPkg class]]) return; NvPkg *pk = o; add(pk->tex); add(pk->view); add(pk->spare); }
@@ -5578,30 +5572,6 @@ static void up_flush(void) {
             up_complete(slot);
         }
     }];
-    if (g_up_io_cb) {
-        id<MTLIOCommandBuffer> iocb = g_up_io_cb;
-        g_up_io_cb = nil;
-        id<MTLSharedEvent> ioev = g_up_io_ev[slot];
-        uint64_t ioval = ++g_up_io_val[slot];
-        if (iocb && ioev) {
-            [iocb signalEvent:ioev value:ioval];
-            [iocb addCompletedHandler:^(id<MTLIOCommandBuffer> icb) {
-                if (icb.status != MTLIOStatusComplete) {
-                    if (ioev.signaledValue < ioval) ioev.signaledValue = ioval;
-                    MLOG("[RED] cold-tex MTLIOCommandBuffer failed status %ld (%s)", (long)icb.status,
-                         icb.error ? icb.error.localizedDescription.UTF8String : "no error");
-                }
-            }];
-            [iocb commit];
-            if (g_q4) {
-                rec_queue_block(^{
-                    pthread_mutex_lock(&g_res_commit_mu);
-                    [g_q4 waitForEvent:ioev value:ioval];
-                    pthread_mutex_unlock(&g_res_commit_mu);
-                });
-            }
-        }
-    }
     res_commit();
     cb_end(cb, nil);
     rec_commit_upload(cb, o);
@@ -6062,28 +6032,6 @@ static void linear_copy_row(uint8_t *dst, const uint8_t *src, size_t size, size_
     if (n < bytes) memset(dst + n, 0, bytes - n);
 }
 static void gws_clear_for_upload(uintptr_t lo, uintptr_t hi, uint64_t keep_serial);
-static id<MTL4ComputeCommandEncoder> cold_up_cur_enc(void *ctx) { (void)ctx; up_begin(); return g_up_ce; }
-static id<MTLBuffer> cold_up_param_alloc(void *ctx, size_t *off) { (void)ctx; return up_param_alloc(off); }
-static id<MTLBuffer> cold_up_stg_alloc(void *ctx, size_t bytes, size_t *off) {
-    (void)ctx; up_begin();
-    if (!bytes) { if (off) *off = 0; return nil; }
-    return up_alloc(bytes, off);
-}
-static void cold_up_res_add(void *ctx, id<MTLAllocation> alloc) { (void)ctx; res_add(alloc); }
-static void cold_up_keep_add(void *ctx, id object) { (void)ctx; if (object && g_up_keep) [g_up_keep addObject:object]; }
-static void cold_up_blit_add(void *ctx, id<MTLBuffer> src, size_t off, size_t row, size_t img,
-                             MTLSize sz, id<MTLTexture> dst, NSUInteger slice, NSUInteger level) {
-    (void)ctx; up_blit_add(src, off, row, img, sz, dst, slice, level);
-}
-static const dm_cold_upload_ops k_cold_up_ops = {
-    .cur_enc = cold_up_cur_enc,
-    .param_alloc = cold_up_param_alloc,
-    .stg_alloc = cold_up_stg_alloc,
-    .res_add = cold_up_res_add,
-    .keep_add = cold_up_keep_add,
-    .blit_add = cold_up_blit_add,
-};
-
 static int gws_owned(uintptr_t lo, uintptr_t hi);
 static id<MTLTexture> pkg_upload_(const tex_t *t, uint64_t *stamp, id<MTLTexture> reuse, MTLTextureUsage keep, id<MTLTexture> prev, const void *span, uint64_t since, unsigned *taken) {
     MTLTextureDescriptor *d = tex_desc(t, 1);
@@ -6125,22 +6073,6 @@ static id<MTLTexture> pkg_upload_(const tex_t *t, uint64_t *stamp, id<MTLTexture
         total += (size_t)((w + bw - 1) / bw) * bpb * ((h + bh - 1) / bh) * z * n;
     }
     g_bp_up_bytes += total;
-    if (!prev && !linear && !rb_shift && !sparse && stamp && g_q4 && dm_cold_tex_enabled() &&
-        !gws_owned((uintptr_t)t->mem, (uintptr_t)t->mem + t->L.size) &&
-        !pend_hits((uint64_t)(uintptr_t)t->mem, t->L.size) &&
-        !drw_hits((uint64_t)(uintptr_t)t->mem, t->L.size) &&
-        !sbw_hits((uint64_t)(uintptr_t)t->mem, (uintptr_t)t->mem + t->L.size) &&
-        !gw_live((uint64_t)(uintptr_t)t->mem, (uintptr_t)t->mem + t->L.size)) {
-        const void *cold_span = nvn_dirty_span(t->mem, t->L.size);
-        if (cold_span && dm_cold_tex_try_reload(g_up_ct, mt, (uint64_t)(uintptr_t)t->mem, t->L.size,
-                                                &t->d, (uint32_t)d.pixelFormat, cold_span, t->pool,
-                                                &k_cold_up_ops, NULL, &g_up_io_cb, NULL, NULL)) {
-            [g_up_texs addObject:mt];
-            if (!g_cb) up_flush();
-            free(need);
-            return mt;
-        }
-    }
     void *mb; uint64_t mo;
     // A texture in a large pool (BIG_MIN) or one that holds only textures is read through a buffer of its own, held by the upload batch: a one-time read must not leave that memory wired for good
     id<MTLBuffer> upsrc = nil; unsigned src_batch = 0;   // the upload batch that holds upsrc (g_up_seq)
@@ -8631,7 +8563,6 @@ static void *tex_mtl_resolve(const tex_t *ct, int *in_storage, int retired, id<M
         }
         pk = [NvPkg new];
         pk->sparse = t->pool && nvn_sparse_pool(t->pool); pk->vgen = pk->vseen = nvn_sparse_gen(); pk->used_tu = g_tu_now; pk->mem = (uintptr_t)t->mem; pk->pool = t->pool; pk->size = t->L.size;
-        pk->cold_desc = t->d; pk->has_cold_desc = 1;
         pk->lost_gen = atomic_load(&g_up_lost_gen);
         pk->sub = g_sub_serial; pk->own = nvn_dirty_own_writes();
         pk->tex = pkg_upload(t, &pk->stamp, nil, 0, nil, NULL, 0, NULL);
@@ -10653,7 +10584,10 @@ static NSString *side_entry(id side, NSString *key, NSString *own) {
 static NvShader *shader_load_z(NSString *pc, int stage, int layer, int zero, uint32_t dev_gen) {
     NSError *e = nil;
     NSData *jd = msl_data([NSString stringWithFormat:@"%@/%@.json", g_msl_dir, pc]);
-    NSDictionary *j = jd ? [NSJSONSerialization JSONObjectWithData:jd options:0 error:nil] : nil;
+    NSDictionary *j;
+    { DM_PIPELINE_SCOPE(parse_span, DM_PIPELINE_PARSE, "host-shader-json-parse", jd.length);
+      j = jd ? [NSJSONSerialization JSONObjectWithData:jd options:0 error:nil] : nil;
+      parse_span.value = j != nil; parse_span.status = j ? "ok" : "missing-or-invalid"; }
     if (j && stage == 2 && [j[@"gs_slice"] isKindOfClass:[NSDictionary class]] && [j[@"chain"] isEqual:@DMSH_CHAIN]) {   // a slice-writing geometry shader has no library: a stub prog_fold_gs replaces
         NvShader *o = [NvShader new]; o->stage = 2; o->lay_loc = -1; strlcpy(o->key, pc.UTF8String, sizeof o->key);
         o->gs_loc = [j[@"gs_slice"][@"loc"] intValue]; o->gs_comp = [[j[@"gs_slice"][@"comp"] description] UTF8String][0];
@@ -14851,8 +14785,13 @@ static id arch_lookup(MTL4PipelineDescriptor *d, int plain, int *from_run) {
     if (from_run) *from_run = 0;
     int compute = [d isKindOfClass:MTL4ComputePipelineDescriptor.class];
     id (^ask)(id<MTL4Archive>) = ^id(id<MTL4Archive> a) {
+        DM_PIPELINE_SCOPE(pso_span, DM_PIPELINE_PSO, compute ? "archive-compute-lookup-attempt" : "archive-render-lookup-attempt", 0);
         atomic_fetch_add_explicit(&g_arch_asks, 1, memory_order_relaxed);
         id ps = compute ? (id)[a newComputePipelineStateWithDescriptor:(MTL4ComputePipelineDescriptor *)d error:nil] : (id)[a newRenderPipelineStateWithDescriptor:d error:nil];
+        atomic_fetch_add_explicit(ps ? &g_pipeline_arch_hit : &g_pipeline_arch_miss, 1, memory_order_relaxed);
+        pso_span.value = ps != nil;
+        pso_span.status = ps ? "archive-hit" : "archive-miss";
+        dm_pipeline_scope_end(&pso_span);
         if (ps) arch_used(a);
         return ps;
     };
@@ -15309,13 +15248,16 @@ static void arch_died(NSError *e) {
     arch_flush_from(ep);
 }
 static id<MTLRenderPipelineState> plain_rps(MTL4PipelineDescriptor *d, NSError **out) {
-    plain_compile_begin(); NSError *e = nil; id ps = [g_comp4 newRenderPipelineStateWithDescriptor:d compilerTaskOptions:nil error:&e]; return compile_done(ps, e, out);
+    DM_PIPELINE_SCOPE(pso_span, DM_PIPELINE_PSO, "metal4-render-create", 0);
+    plain_compile_begin(); NSError *e = nil; id ps = [g_comp4 newRenderPipelineStateWithDescriptor:d compilerTaskOptions:nil error:&e]; PIPELINE_RESULT(pso_span, ps); return compile_done(ps, e, out);
 }
 static id<MTLComputePipelineState> plain_cps(MTL4ComputePipelineDescriptor *d, NSError **out) {
-    plain_compile_begin(); NSError *e = nil; id ps = [g_comp4 newComputePipelineStateWithDescriptor:d compilerTaskOptions:nil error:&e]; return compile_done(ps, e, out);
+    DM_PIPELINE_SCOPE(pso_span, DM_PIPELINE_PSO, "metal4-compute-create", 0);
+    plain_compile_begin(); NSError *e = nil; id ps = [g_comp4 newComputePipelineStateWithDescriptor:d compilerTaskOptions:nil error:&e]; PIPELINE_RESULT(pso_span, ps); return compile_done(ps, e, out);
 }
 static id<MTLRenderPipelineState> plain_spec(MTL4RenderPipelineDescriptor *d, id<MTLRenderPipelineState> base, NSError **out) {
-    plain_compile_begin(); NSError *e = nil; id ps = [g_comp4 newRenderPipelineStateBySpecializationWithDescriptor:d pipeline:base error:&e]; return compile_done(ps, e, out);
+    DM_PIPELINE_SCOPE(pso_span, DM_PIPELINE_PSO, "metal4-render-specialize", 0);
+    plain_compile_begin(); NSError *e = nil; id ps = [g_comp4 newRenderPipelineStateBySpecializationWithDescriptor:d pipeline:base error:&e]; PIPELINE_RESULT(pso_span, ps); return compile_done(ps, e, out);
 }
 // Captures that share a vertex-stage function (a render pipeline's vertex function, a mesh pipeline's object and mesh functions, a compute pipeline's kernel) never compile at the
 // same time. A capturing compile looks its program up in its period's archive (MultiLevelAirntBinaryCache::
@@ -15456,8 +15398,10 @@ static id<MTLRenderPipelineState> arch_capture_try(MTL4PipelineDescriptor *d, NS
         if (arch_pkg_on()) arch_pkg_note_fallback(d, vd, 0, ps != nil, nil, pe);
         return ps;
     }
+    DM_PIPELINE_SCOPE(pso_span, DM_PIPELINE_PSO, "metal4-render-capture-create", 0);
     ser_compile_begin(); ArchEpoch *ep = ep_enter(); NSError *ce = nil;
     id<MTLRenderPipelineState> ps = [ep->comp newRenderPipelineStateWithDescriptor:d compilerTaskOptions:nil error:&ce];
+    PIPELINE_RESULT(pso_span, ps);
     // The period may already belong to its writer. Mark it while still joined, before any fallback, even if the fallback also fails or its caller ignores the error.
     if (!ps && err_compiler_died(ce)) { atomic_store(&ep->crashed, 1); arch_died(ce); }
     fn_release(fk, fn);
@@ -15492,8 +15436,10 @@ static id<MTLComputePipelineState> arch_capture_cs(MTL4ComputePipelineDescriptor
         if (arch_pkg_on()) arch_pkg_note_fallback(d, 0, 1, ps != nil, nil, pe);
         return ps;
     }
+    DM_PIPELINE_SCOPE(pso_span, DM_PIPELINE_PSO, "metal4-compute-capture-create", 0);
     ser_compile_begin(); ArchEpoch *ep = ep_enter(); NSError *ce = nil;
     id<MTLComputePipelineState> ps = [ep->comp newComputePipelineStateWithDescriptor:d compilerTaskOptions:nil error:&ce];
+    PIPELINE_RESULT(pso_span, ps);
     if (!ps && err_compiler_died(ce)) { atomic_store(&ep->crashed, 1); arch_died(ce); }
     fn_release(fk, fn);
     int full = 0;
@@ -15642,8 +15588,10 @@ static id<MTLComputePipelineState> m4_compute_pso_lib(id<MTLLibrary> lib, NSStri
     if (comp) {
         MTL4LibraryFunctionDescriptor *fd = [MTL4LibraryFunctionDescriptor new]; fd.library = lib; fd.name = name;
         MTL4ComputePipelineDescriptor *d = [MTL4ComputePipelineDescriptor new]; d.computeFunctionDescriptor = fd;
+        DM_PIPELINE_SCOPE(pso_span, DM_PIPELINE_PSO, "metal4-compute-harvest-create", 0);
         plain_compile_begin(); NSError *ce = nil;
         id<MTLComputePipelineState> ps = [comp newComputePipelineStateWithDescriptor:d compilerTaskOptions:nil error:&ce];
+        PIPELINE_RESULT(pso_span, ps);
         return compile_done(ps, ce, e);
     }
     return dev_cps([lib newFunctionWithName:name], e);
@@ -15672,8 +15620,10 @@ static id<MTLRenderPipelineState> m4_render_pso(MTLRenderPipelineDescriptor *d, 
     id<MTL4Compiler> comp = host_comp4();
     MTL4RenderPipelineDescriptor *m = comp ? pso_desc4(d, 0, 0) : nil;
     if (m) {
+        DM_PIPELINE_SCOPE(pso_span, DM_PIPELINE_PSO, "metal4-render-harvest-create", 0);
         plain_compile_begin(); NSError *ce = nil;
         id<MTLRenderPipelineState> ps = [comp newRenderPipelineStateWithDescriptor:m compilerTaskOptions:nil error:&ce];
+        PIPELINE_RESULT(pso_span, ps);
         return compile_done(ps, ce, e);
     }
     return dev_rps(d, e);
@@ -15746,8 +15696,15 @@ static id<MTLComputePipelineState> cps_new_tg(id<MTLFunction> f, int off, int tg
     if ([fd isKindOfClass:MTL4LibraryFunctionDescriptor.class] || fd_host_fc(fd)) {   // a specialized one: fn_spec's or fn_off's, of a function with only host-specialized constants (pso_offline.py HOST_CONSTANTS)
         d = [MTL4ComputePipelineDescriptor new]; d.computeFunctionDescriptor = fd;
         d.threadGroupSizeIsMultipleOfThreadExecutionWidth = tg_mult32 ? YES : NO;
-        if (g_arch_bundle && (ps = [g_arch_bundle newComputePipelineStateWithDescriptor:d error:nil])) atomic_fetch_add(&g_cps_arch, 1);
-        else { int from_run = 0; if ((ps = arch_lookup(d, 1, &from_run))) {   // arch_capture_cs writes them to plain files only
+        if (g_arch_bundle) {
+            DM_PIPELINE_SCOPE(pso_span, DM_PIPELINE_PSO, "bundle-archive-compute-lookup-attempt", 0);
+            ps = [g_arch_bundle newComputePipelineStateWithDescriptor:d error:nil];
+            atomic_fetch_add_explicit(ps ? &g_pipeline_arch_hit : &g_pipeline_arch_miss, 1, memory_order_relaxed);
+            pso_span.value = ps != nil; pso_span.status = ps ? "archive-hit" : "archive-miss";
+            dm_pipeline_scope_end(&pso_span);
+            if (ps) atomic_fetch_add(&g_cps_arch, 1);
+        }
+        if (!ps) { int from_run = 0; if ((ps = arch_lookup(d, 1, &from_run))) {   // arch_capture_cs writes them to plain files only
             atomic_fetch_add(&g_cps_run, 1);
             if (from_run && g_compact_enabled && atomic_load(&g_warm_running)) arch_harvest(d, 1);
         } }
@@ -16169,7 +16126,10 @@ static id<MTLRenderPipelineState> pso_build_ex(MTLRenderPipelineDescriptor *d, i
         if (!whole) { if (compile && e) *e = [NSError errorWithDomain:@"nxnative.NVN.Pipeline" code:2 userInfo:@{NSLocalizedDescriptionKey: @"a colour-mapped pipeline needs the Metal 4 compiler and function descriptors"}]; return nil; }
         if (!compile) return nil;
         whole.colorAttachmentMappingState = MTL4LogicalToPhysicalColorAttachmentMappingStateInherited;
-        return [g_comp4 newRenderPipelineStateWithDescriptor:whole compilerTaskOptions:nil error:e];
+        DM_PIPELINE_SCOPE(pso_span, DM_PIPELINE_PSO, "metal4-whole-render-create", 0);
+        id<MTLRenderPipelineState> ps = [g_comp4 newRenderPipelineStateWithDescriptor:whole compilerTaskOptions:nil error:e];
+        PIPELINE_RESULT(pso_span, ps);
+        return ps;
     }
     // A pipeline specialized from a base with open colour state gives its fragment function 0 for [[primitive_id]], where one built whole gives the real IDs (macOS 27.2, Apple M6: 4 triangles of a draw
     // counted per ID, 16384 0 0 0 against 4096 each, whatever the vertex function). So a fragment shader that reads the ID gets a whole pipeline, with no base to share. Fire Emblem Fortune's Weave's
@@ -16609,7 +16569,13 @@ static MTL4FunctionDescriptor *pre_fn(id<MTLLibrary> lib, NSString *name) {   //
     fc_set_mwa(cv, fc);
     MTL4SpecializedFunctionDescriptor *sd = [MTL4SpecializedFunctionDescriptor new]; sd.functionDescriptor = ld; sd.constantValues = cv; return sd;
 }
-static NSDictionary *pre_json(NSString *key) { NSData *d = msl_data([NSString stringWithFormat:@"%@/%@_b.json", g_msl_dir, key]); return d ? [NSJSONSerialization JSONObjectWithData:d options:0 error:nil] : nil; }
+static NSDictionary *pre_json(NSString *key) {
+    NSData *d = msl_data([NSString stringWithFormat:@"%@/%@_b.json", g_msl_dir, key]);
+    DM_PIPELINE_SCOPE(parse_span, DM_PIPELINE_PARSE, "host-prewarm-shader-json-parse", d.length);
+    NSDictionary *j = d ? [NSJSONSerialization JSONObjectWithData:d options:0 error:nil] : nil;
+    parse_span.value = j != nil; parse_span.status = j ? "ok" : "missing-or-invalid";
+    return j;
+}
 // The base of one pair as the draws make it (pso_desc_pull / pso_desc), or nil when the pair is left to the draws. Call inside an autorelease pool
 static MTL4RenderPipelineDescriptor *pre_desc(NSString *vk, NSString *fk, int zero) {
     NSDictionary *vj = pre_json(vk), *fj = pre_json(fk);
@@ -18483,10 +18449,6 @@ static void seen_stamp_used(uint32_t now, int clear) {
 // ID's views, the view cache, and the pool-table entries (marked evicted so a pool walk leaves the ID its stand-in or dummy until a shader reads it; a bind makes it again at once). Submit thread
 enum { PKG_IDLE_DS = 300, PKG_VOLATILE_DS = 100, PKG_SWEEP_DS = 100 };   // deciseconds: 30 s hard-evict, 10 s soft-volatile, 10 s periodic sweep
 static _Atomic uint64_t g_evict_n, g_evict_bytes;
-static _Atomic(dm_cold_tex_evict_fn) g_cold_evict_hook;
-void nvn_mtl_set_cold_evict_hook(dm_cold_tex_evict_fn fn) {
-    atomic_store_explicit(&g_cold_evict_hook, fn, memory_order_release);
-}
 static NSHashTable *g_vol_pending;
 static void pkg_vol_promote_ready(void) {
     if (!g_vol_pending.count || !tex_volatile_on()) return;
@@ -18511,8 +18473,6 @@ static void pkg_vol_promote_ready(void) {
     for (NvPkg *pk in drop) [g_vol_pending removeObject:pk];
 }
 typedef struct { __unsafe_unretained NvPkg *pk; uint32_t last_use; uint64_t bytes; } pkg_cand_t;
-typedef struct { uint64_t mem; size_t size; uint32_t fmt, w, h, levels, layers; } cold_evict_meta_t;
-typedef struct { uint64_t mem; size_t size; nvn_texdesc desc; uint32_t fmt; uint64_t stamp; const void *span, *pool; } cold_stream_meta_t;
 static int pkg_cand_cmp(const void *a, const void *b) {
     const pkg_cand_t *x = (const pkg_cand_t *)a, *y = (const pkg_cand_t *)b;
     if (x->last_use != y->last_use) return x->last_use < y->last_use ? -1 : 1;
@@ -18590,25 +18550,11 @@ static uint64_t pkg_reclaim_budget(unsigned *n_out, uint32_t idle_ds, uint64_t b
     if (!victims.count) return 0;
     // Let go of them together. g_rmu before g_smu, as everywhere
     nvn_hmap gone_ser = {.klen = 8};
-    dm_cold_tex_evict_fn hook = soft_volatile ? NULL : atomic_load_explicit(&g_cold_evict_hook, memory_order_acquire);
-    int cold_stream = !soft_volatile && dm_cold_tex_enabled();
-    cold_evict_meta_t *hook_meta = NULL; size_t nhook = 0;
-    cold_stream_meta_t *stream_meta = NULL; size_t nstream = 0;
     os_unfair_lock_lock(&g_rmu); pthread_mutex_lock(&g_smu);
     { NSUInteger was = victims.count;   // a pin, the sharing table or a serial that took its texture over (cpu_unc_drop) holds it (nvn_owner.m)
       for (NvPkg *pk in victims.allObjects) if (tex_object_pinned(pk) || own_shared_locked(pk->tex) || entry_holds((__bridge void *)pk->tex)) [victims removeObject:pk];
       if (!soft_volatile) g_evict_why[4] = (unsigned)(was - victims.count); }
     if (!victims.count) { pthread_mutex_unlock(&g_smu); os_unfair_lock_unlock(&g_rmu); return 0; }
-    if (hook) {
-        hook_meta = malloc(victims.count * sizeof *hook_meta);
-        if (hook_meta) for (NvPkg *pk in victims.allObjects) if (pk->tex)
-            hook_meta[nhook++] = (cold_evict_meta_t){(uint64_t)pk->mem, (size_t)pk->size, (uint32_t)pk->tex.pixelFormat, (uint32_t)pk->tex.width, (uint32_t)pk->tex.height, (uint32_t)pk->tex.mipmapLevelCount, (uint32_t)pk->tex.arrayLength};
-    }
-    if (cold_stream) {
-        stream_meta = malloc(victims.count * sizeof *stream_meta);
-        if (stream_meta) for (NvPkg *pk in victims.allObjects) if (pk->tex && pk->has_cold_desc && pk->span)
-            stream_meta[nstream++] = (cold_stream_meta_t){(uint64_t)pk->mem, (size_t)pk->size, pk->cold_desc, (uint32_t)pk->tex.pixelFormat, pk->stamp, pk->span, pk->pool};
-    }
     nvn_hmap *gs = &gone_ser;
     if (soft_volatile) {
         own_each_locked(^(uint64_t serial, id o, int ghost) { (void)ghost; if ([victims containsObject:o]) nvn_hm_put(gs, &serial, (void *)1); });
@@ -18669,16 +18615,6 @@ static uint64_t pkg_reclaim_budget(unsigned *n_out, uint32_t idle_ds, uint64_t b
             n++; bytes += pk->tex.allocatedSize;
         }
     } else {
-        if (hook_meta) {
-            for (size_t i = 0; i < nhook; i++) hook(hook_meta[i].mem, hook_meta[i].size, hook_meta[i].fmt, hook_meta[i].w, hook_meta[i].h, hook_meta[i].levels, hook_meta[i].layers);
-            free(hook_meta);
-        }
-        if (stream_meta) {
-            for (size_t i = 0; i < nstream; i++)
-                dm_cold_tex_enqueue(stream_meta[i].mem, stream_meta[i].size, &stream_meta[i].desc, stream_meta[i].fmt,
-                                    stream_meta[i].stamp, stream_meta[i].span, stream_meta[i].pool);
-            free(stream_meta);
-        }
         atomic_fetch_add(&g_evict_n, n); atomic_fetch_add(&g_evict_bytes, bytes);
     }
     nvn_hm_free(&gone_ser);
@@ -28082,7 +28018,7 @@ static void copy_t2t(const p_copy_t2t *c) {
 // NVN2's DLSS on MetalFX's temporal scaler, one scaler per network and set of formats and texture sizes (hle_nvn.c "NVN2's DLSS"). The flags are NGX's feature flags (the game passes 0x2000000a: motion
 // vectors at the input's size, inverted depth, with 0x40 for its DLSSAutoExposure). Where MetalFX takes no scaler for the formats, or a depth or motion texture is missing, the input is scaled
 // bilinearly into the output with a red line: the frame stays whole, without the temporal gain
-enum { DLSS_F_DEPTH_INVERTED = 1 << 3, DLSS_F_AUTO_EXPOSURE = 1 << 6 };
+enum { DLSS_F_MV_LOWRES = 1 << 1, DLSS_F_DEPTH_INVERTED = 1 << 3, DLSS_F_AUTO_EXPOSURE = 1 << 6 };
 // The networks are named by their serials (hle_nvn.c nvnDlssNetworkInitialize), so one made again in the same memory is another network here. A scaler retired on
 // nvnDlssNetworkFinalize (mtl_dlss_forget) or evicted when the cache is full (Fast Fusion had made 8 networks by its 9th minute) is held until this submission completes
 // (defer_obj_release): a Metal 4 command buffer does not retain what is encoded into it, and the network's earlier evaluations in the submission still use it. Dropped at once, the
@@ -28126,21 +28062,6 @@ static id<MTLRenderPipelineState> dlss_alpha_pso(MTLPixelFormat pf) {
     return ps;
 }
 
-static id<MTL4ArgumentTable> g_dlss_react_at;
-static id<MTLComputePipelineState> dlss_reactive_pso(void) {
-    static id<MTLComputePipelineState> ps; static int tried;
-    if (!tried) {
-        tried = 1;
-        NSError *e = nil; id<MTLLibrary> lib = host_lib("copy", &e);
-        if (lib) ps = m4_compute_pso_lib(lib, @"dlss_reactive", &e);
-        MTL4ArgumentTableDescriptor *ad = [MTL4ArgumentTableDescriptor new];
-        ad.maxTextureBindCount = 5; ad.maxBufferBindCount = 2;
-        g_dlss_react_at = [g_dev newArgumentTableWithDescriptor:ad error:&e];
-        if (!ps || !g_dlss_react_at) { ps = nil; MLOG("[RED] DLSS: cannot create synthesized reactive mask pipeline: %s", e ? e.localizedDescription.UTF8String : "no library"); }
-    }
-    return ps;
-}
-
 // One scaler per network and input box, not one per network: a game with dynamic resolution renders into textures of a few sizes and steps between them every few
 // seconds, and each synchronous build stalls the replay about 80 ms (Xenoblade Chronicles DE, 0400FF500E34A001: 1280x720 to 960x540, 191 builds and 190 frames of
 // about 88 ms in 5 minutes of play). A kept scaler that becomes the network's current one again starts with a reset, as a new one does: its history is from another size.
@@ -28149,11 +28070,10 @@ typedef struct {
     uint64_t net, used;
     id<MTL4FXTemporalScaler> sc;
     id<MTLTexture> inputs[DLSS_TEXTURES];
-    id<MTLTexture> synth_mask, prev_dep[2];
+    id<MTLTexture> mv_in;   // the motion vectors scaled down to the input's size (dlss_motion_to_input)
     NSUInteger key[10];
-    NSUInteger last_iw, last_ih;
     float lo, hi;
-    int fresh, mask, synth, prev_dep_idx, cur, staged;
+    int fresh, mask, cur, staged;
 } dlss_scaler;
 #define DLSS_KEEP 12
 static dlss_scaler g_dlss[DLSS_KEEP];
@@ -28166,9 +28086,8 @@ static void dlss_scaler_drop(dlss_scaler *e) {
         if (e->inputs[k]) defer_obj_release(e->inputs[k]);
         e->inputs[k] = nil;
     }
-    if (e->synth_mask) { res_remove(e->synth_mask); defer_obj_release(e->synth_mask); e->synth_mask = nil; }
-    for (int k = 0; k < 2; k++) if (e->prev_dep[k]) { res_remove(e->prev_dep[k]); defer_obj_release(e->prev_dep[k]); e->prev_dep[k] = nil; }
-    e->synth = 0; e->prev_dep_idx = 0;
+    if (e->mv_in) defer_obj_release(e->mv_in);
+    e->mv_in = nil;
     e->staged = 0;
 }
 static pthread_mutex_t g_dlss_retire_mu = PTHREAD_MUTEX_INITIALIZER;
@@ -28265,17 +28184,13 @@ static dlss_scaler *dlss_scaler_for(const p_dlss *c, id<MTLTexture> col, id<MTLT
         dispatch_queue_attr_t attr = dispatch_queue_attr_make_with_qos_class(DISPATCH_QUEUE_SERIAL, QOS_CLASS_USER_INITIATED, 0);
         q = dispatch_queue_create("dm.nvn.dlss-compile", attr);
     });
-    static int react_on = -1;
-    if (react_on < 0) { const char *re = getenv("DM_NVN_DLSS_REACTIVE"); react_on = !re || atoi(re) != 0; }
     MTLPixelFormat col_fmt = col.pixelFormat, dep_fmt = dep.pixelFormat, mot_fmt = mot.pixelFormat, out_fmt = out.pixelFormat;
-    const int use_synth = !bias && react_on && dlss_reactive_pso() != nil;
-    MTLPixelFormat bias_fmt = bias ? bias.pixelFormat : (use_synth ? MTLPixelFormatR8Unorm : MTLPixelFormatInvalid);
+    MTLPixelFormat bias_fmt = bias ? bias.pixelFormat : MTLPixelFormatInvalid;
     NSUInteger out_w = out.width, out_h = out.height;
     BOOL auto_exp = (c->flags & DLSS_F_AUTO_EXPOSURE) != 0;
     float lo = e->lo, hi = e->hi;
     __block id<MTL4FXTemporalScaler> built_sc = nil;
-    __block int built_mask = bias != nil || use_synth;
-    __block int built_synth = use_synth;
+    __block int built_mask = bias != nil;
     dispatch_semaphore_t sem = dispatch_semaphore_create(0);
     dispatch_async(q, ^{
         @autoreleasepool {
@@ -28298,7 +28213,7 @@ static dlss_scaler *dlss_scaler_for(const p_dlss *c, id<MTLTexture> col, id<MTLT
                 built_sc = [d newTemporalScalerWithDevice:g_dev compiler:g_dlss_comp];
                 if (!built_sc && bias_fmt) {
                     MLOG("[RED] DLSS: MetalFX makes no temporal scaler with a reactive mask of format %lu; the game's bias mask is dropped", (unsigned long)bias_fmt);
-                    d.reactiveMaskTextureEnabled = NO; built_mask = 0; built_synth = 0;
+                    d.reactiveMaskTextureEnabled = NO; built_mask = 0;
                     built_sc = [d newTemporalScalerWithDevice:g_dev compiler:g_dlss_comp];
                 }
             }
@@ -28307,7 +28222,6 @@ static dlss_scaler *dlss_scaler_for(const p_dlss *c, id<MTLTexture> col, id<MTLT
     });
     dispatch_semaphore_wait(sem, DISPATCH_TIME_FOREVER);
     e->mask = built_mask;
-    e->synth = built_synth;
     e->sc = built_sc;
     built_sc = nil;
     if (!e->sc) MLOG("[RED] DLSS: MetalFX makes no temporal scaler for colour format %lu, depth %lu, motion %lu, output %lu, %lux%lu (scale %.2f-%.2f) → %lux%lu; scaling bilinearly", (unsigned long)col.pixelFormat,
@@ -28466,44 +28380,31 @@ static int dlss_queue_encode(void (^encode)(id<MTL4CommandBuffer>)) {
     g_last_end_relaxed = 0;
     return 1;
 }
-typedef struct {
-    id<MTL4FXSpatialScaler> sc;
-    NSUInteger key[6];
-    uint64_t used;
-} dlss_spatial_entry;
-#define DLSS_SPATIAL_KEEP 8
-static dlss_spatial_entry g_dlss_sp[DLSS_SPATIAL_KEEP];
-static uint64_t g_dlss_sp_use;
-
-static id<MTL4FXSpatialScaler> dlss_spatial_for(id<MTLTexture> col, id<MTLTexture> out) {
-    NSUInteger key[6] = {col.pixelFormat, out.pixelFormat, col.width, col.height, out.width, out.height};
-    dlss_spatial_entry *e = NULL, *spare = NULL;
-    for (int i = 0; i < DLSS_SPATIAL_KEEP; i++) {
-        dlss_spatial_entry *s = &g_dlss_sp[i];
-        if (s->sc && !memcmp(s->key, key, sizeof key)) { e = s; break; }
-        if (!spare || (spare->sc && (!s->sc || s->used < spare->used))) spare = s;
+// Motion vectors at the output's size. Without NGX's MVLowRes feature flag (1 << 1) DLSS takes them at the output's size, in the output's pixels: NVIDIA's dilated high-resolution
+// motion vectors, the default of Unreal's DLSS plugin (r.NGX.DLSS.DilateMotionVectors 1). MetalFX's temporal scaler takes them at the input's size, in the input's pixels, and
+// read at the input's coordinates a 1920x1080 map gave each input pixel the motion of another (the map's top-left quarter), twice as long: a camera turn moves every pixel alike and
+// hid it, walking forward (motion that grows towards the edges and with nearness) left trails behind everything (Hogwarts Legacy, Switch 2: the same game gave no trails with
+// r.NGX.DLSS.DilateMotionVectors 0, its 960x540 vectors). So such a map is drawn down to the input's size (nearest texel: averaging dilated vectors across an edge makes motion no
+// pixel has) into the scaler's own texture, and its scale takes input over output. A map of the input's size, flag or not, goes to MetalFX as before. → 0 when the texture cannot be made
+static int dlss_motion_to_input(dlss_scaler *e, p_dlss *a, __strong id<MTLTexture> *mot, NSUInteger iw, NSUInteger ih) {
+    id<MTLTexture> m = *mot; id<MTL4FXTemporalScaler> sc = e->sc;
+    int mx = a->base[DLSS_MOTION][0], my = a->base[DLSS_MOTION][1], ow = a->ow > 0 ? a->ow : (int)sc.outputWidth, oh = a->oh > 0 ? a->oh : (int)sc.outputHeight;
+    if ((a->flags & DLSS_F_MV_LOWRES) || mx < 0 || my < 0 || (NSUInteger)ow <= iw || (NSUInteger)oh <= ih || m.width < (NSUInteger)(mx + ow) || m.height < (NSUInteger)(my + oh)) return 1;
+    if (!e->mv_in || e->mv_in.pixelFormat != m.pixelFormat) {
+        if (e->mv_in) defer_obj_release(e->mv_in);
+        MTLTextureDescriptor *d = [MTLTextureDescriptor texture2DDescriptorWithPixelFormat:m.pixelFormat width:sc.inputWidth height:sc.inputHeight mipmapped:NO];
+        d.storageMode = MTLStorageModePrivate; d.usage = sc.motionTextureUsage | MTLTextureUsageRenderTarget | MTLTextureUsageShaderRead;
+        e->mv_in = [g_dev newTextureWithDescriptor:d];
+        if (!e->mv_in) return 0;
+        e->mv_in.label = @"DLSS motion vectors at the input's size"; res_add(e->mv_in);
+        static int once; if (!once++) MLOG("DLSS: the game's motion vectors are at the output's size (%lux%lu, no MVLowRes flag): drawn down to the input's %lux%lu for MetalFX", (unsigned long)m.width, (unsigned long)m.height, (unsigned long)iw, (unsigned long)ih);
     }
-    if (e) { e->used = ++g_dlss_sp_use; return e->sc; }
-    e = spare;
-    if (e->sc) defer_obj_release(e->sc);
-    e->sc = nil;
-    memcpy(e->key, key, sizeof key);
-    e->used = ++g_dlss_sp_use;
-    if (![MTLFXSpatialScalerDescriptor supportsMetal4FX:g_dev]) return nil;
-    if (!g_dlss_comp) g_dlss_comp = [g_dev newCompilerWithDescriptor:[MTL4CompilerDescriptor new] error:nil];
-    if (!g_dlss_comp) return nil;
-    MTLFXSpatialScalerDescriptor *d = [MTLFXSpatialScalerDescriptor new];
-    d.colorTextureFormat = col.pixelFormat; d.outputTextureFormat = out.pixelFormat;
-    d.inputWidth = col.width; d.inputHeight = col.height;
-    d.outputWidth = out.width; d.outputHeight = out.height;
-    int hdr = (col.pixelFormat == MTLPixelFormatRG11B10Float || col.pixelFormat == MTLPixelFormatRGBA16Float || col.pixelFormat == MTLPixelFormatRGBA32Float);
-    d.colorProcessingMode = hdr ? MTLFXSpatialScalerColorProcessingModeHDR : MTLFXSpatialScalerColorProcessingModePerceptual;
-    e->sc = [d newSpatialScalerWithDevice:g_dev compiler:g_dlss_comp];
-    if (e->sc) MLOG("DLSS: MetalFX spatial scaler %lux%lu → %lux%lu (format %lu → %lu, %s)", (unsigned long)col.width, (unsigned long)col.height, (unsigned long)out.width, (unsigned long)out.height, (unsigned long)col.pixelFormat, (unsigned long)out.pixelFormat, hdr ? "HDR" : "Perceptual");
-    else MLOG("[RED] DLSS: MetalFX makes no spatial scaler for %lux%lu format %lu → %lux%lu format %lu; scaling bilinearly", (unsigned long)col.width, (unsigned long)col.height, (unsigned long)col.pixelFormat, (unsigned long)out.width, (unsigned long)out.height, (unsigned long)out.pixelFormat);
-    return e->sc;
+    NVNcopyRegion sr = {mx, my, 0, ow, oh, 1}, dr = {0, 0, 0, (int)iw, (int)ih, 1};
+    if (!copy_t2t_draw(m, e->mv_in, 0, 0, 0, 0, &sr, &dr, 0, 0)) return 0;
+    *mot = e->mv_in; a->base[DLSS_MOTION][0] = a->base[DLSS_MOTION][1] = 0;
+    a->mv[0] *= (float)iw / (float)ow; a->mv[1] *= (float)ih / (float)oh;
+    return 1;
 }
-
 static void dlss_eval(const p_dlss *c) {
     rp_flush();   // the passes before it land first: they write its inputs
     id<MTLTexture> col = c->tex[DLSS_COLOR] ? tex_mtl_replay(c->tex[DLSS_COLOR]) : nil, dep = c->tex[DLSS_DEPTH] ? tex_mtl_replay(c->tex[DLSS_DEPTH]) : nil, mot = c->tex[DLSS_MOTION] ? tex_mtl_replay(c->tex[DLSS_MOTION]) : nil,
@@ -28520,69 +28421,17 @@ static void dlss_eval(const p_dlss *c) {
         bias = nil;
     }
     rp_end(); if (g_blit) { enc_b_end(g_blit); g_blit = nil; }
-    // Diagnostic DM_NVN_DLSS_BILINEAR=1 / DM_NVN_DLSS_SPATIAL=1 / DM_NVN_DLSS_MODE=bilinear|spatial|temporal
-    static int bilinear = -1, spatial = -1;
-    if (bilinear < 0) {
-        const char *mode = getenv("DM_NVN_DLSS_MODE");
-        const char *be = getenv("DM_NVN_DLSS_BILINEAR");
-        const char *se = getenv("DM_NVN_DLSS_SPATIAL");
-        bilinear = (be && atoi(be)) || (mode && !strcmp(mode, "bilinear"));
-        spatial = !bilinear && ((se && atoi(se)) || (mode && !strcmp(mode, "spatial")));
-        if (bilinear) MLOG("DLSS: bilinear upscaling (no temporal ghosting)");
-        else if (spatial) MLOG("DLSS: MetalFX spatial scaler (no temporal ghosting)");
-    }
-    int keep_alpha = (mtl_pf_chmask(out.pixelFormat) & 8) != 0;
-    if (spatial && !bilinear && !c->base[DLSS_COLOR][0] && !c->base[DLSS_COLOR][1] && !c->base[DLSS_OUTPUT][0] && !c->base[DLSS_OUTPUT][1] && iw <= out.width && ih <= out.height) {
-        id<MTL4FXSpatialScaler> sp = dlss_spatial_for(col, out);
-        id<MTLRenderPipelineState> alpha_ps = sp && keep_alpha ? dlss_alpha_pso(out.pixelFormat) : nil;
-        if (sp && (!keep_alpha || alpha_ps)) {
-            MTLTextureUsage col_use = sp.colorTextureUsage | (keep_alpha ? MTLTextureUsageShaderRead : 0);
-            MTLTextureUsage out_use = sp.outputTextureUsage | (keep_alpha ? MTLTextureUsageRenderTarget : 0);
-            if ((col.usage & col_use) != col_use) col = tex_upgrade(c->tex[DLSS_COLOR], col, col_use, col.pixelFormat);
-            if ((out.usage & out_use) != out_use) out = tex_upgrade(c->tex[DLSS_OUTPUT], out, out_use, out.pixelFormat);
-            if (g_blit) { enc_b_end(g_blit); g_blit = nil; }
-            ubd_land_compute();
-            id<MTLBuffer> alpha_pb = nil; size_t alpha_po = 0; NSUInteger ow = sp.outputWidth, oh = sp.outputHeight;
-            if (keep_alpha) {
-                if (iw > col.width || ih > col.height || ow > out.width || oh > out.height) keep_alpha = 0;
-                else {
-                    alpha_po = arena_alloc(48, &alpha_pb);
-                    float *p = (float *)((uint8_t *)alpha_pb.contents + alpha_po);
-                    p[0] = 0; p[1] = 0; p[2] = (float)iw / ow; p[3] = (float)ih / oh;
-                    p[4] = 0; p[5] = 0; p[6] = col.width; p[7] = col.height;
-                    p[8] = 0.5f; p[9] = 0.5f; p[10] = iw - 0.5f; p[11] = ih - 0.5f;
-                }
-            }
-            fam_prepare_write(out, 1);
-            void (^encode_sp)(id<MTL4CommandBuffer>) = ^(id<MTL4CommandBuffer> cb) {
-                sp.colorTexture = col; sp.outputTexture = out;
-                sp.inputContentWidth = iw; sp.inputContentHeight = ih;
-                [sp encodeToCommandBuffer:cb];
-                if (keep_alpha) {
-                    MTL4RenderPassDescriptor *rp = [MTL4RenderPassDescriptor new];
-                    rp.colorAttachments[0].texture = out; rp.colorAttachments[0].loadAction = MTLLoadActionLoad; rp.colorAttachments[0].storeAction = MTLStoreActionStore;
-                    id<MTL4RenderCommandEncoder> en = [cb renderCommandEncoderWithDescriptor:rp];
-                    [en barrierAfterQueueStages:MTLStageAll beforeStages:MTLStageAll visibilityOptions:resource_vis()];
-                    [en setArgumentTable:g_dlss_alpha_at atStages:MTLRenderStageFragment];
-                    [g_dlss_alpha_at setTexture:col.gpuResourceID atIndex:0]; [g_dlss_alpha_at setSamplerState:g_dlss_alpha_samp.gpuResourceID atIndex:0];
-                    [g_dlss_alpha_at setAddress:alpha_pb.gpuAddress + alpha_po atIndex:0];
-                    [en setViewport:(MTLViewport){0, 0, ow, oh, 0, 1}];
-                    [en setScissorRect:(MTLScissorRect){0, 0, ow, oh}];
-                    [en setRenderPipelineState:alpha_ps]; [en drawPrimitives:MTLPrimitiveTypeTriangle vertexStart:0 vertexCount:3]; m4_end(en);
-                }
-            };
-            if (!dlss_queue_encode(encode_sp)) {
-                mfx_order(g_cb, nil, MTLOriginMake(0, 0, 0), MTLSizeMake(0, 0, 0), nil);
-                rec_cb_block(g_cb, encode_sp);
-            }
-            ua_note_write(c->tex[DLSS_OUTPUT], out, 0, 0);
-            return;
-        }
-    }
+    // Diagnostic DM_NVN_DLSS_BILINEAR=1 (off by default): every evaluation takes the bilinear stand-in below, to tell MetalFX's part in a GPU fault or stall
+    static int bilinear = -1; if (bilinear < 0) { const char *be = getenv("DM_NVN_DLSS_BILINEAR"); bilinear = be && atoi(be); if (bilinear) MLOG("DM_NVN_DLSS_BILINEAR: DLSS drawn bilinear (diagnostic)"); }
     dlss_scaler *e = dep && mot && !bilinear ? dlss_scaler_for(c, col, dep, mot, out, bias, iw, ih) : NULL;
+    int keep_alpha = (mtl_pf_chmask(out.pixelFormat) & 8) != 0;
     id<MTLRenderPipelineState> alpha_ps = e && keep_alpha ? dlss_alpha_pso(out.pixelFormat) : nil;
     if (e && keep_alpha && !alpha_ps) e = NULL;   // a bilinear draw preserves all channels; never accept MetalFX's opaque output when alpha cannot be restored
     p_dlss a = *c;
+    if (e && mot && !dlss_motion_to_input(e, &a, &mot, iw, ih)) {
+        static int once; if (!once++) MLOG("[RED] DLSS: could not scale the output-size motion vectors down to the input; scaling bilinearly");
+        e = NULL;
+    }
     if (e && e->staged) {
         id<MTLTexture> inputs[] = {col, dep, mot, nil, bias};
         if (dlss_stage_inputs(e, &a, inputs, iw, ih)) {
@@ -28624,24 +28473,7 @@ static void dlss_eval(const p_dlss *c) {
     if (@available(macOS 27.0, iOS 27.0, *)) {} else if (a.base[DLSS_COLOR][0] || a.base[DLSS_COLOR][1] || a.base[DLSS_DEPTH][0] || a.base[DLSS_DEPTH][1] || a.base[DLSS_MOTION][0] || a.base[DLSS_MOTION][1] || a.base[DLSS_OUTPUT][0] || a.base[DLSS_OUTPUT][1] || (bias && (a.base[DLSS_BIAS][0] || a.base[DLSS_BIAS][1]))) {
         static int once; if (!once++) MLOG("[RED] DLSS: rectangles away from the origin need macOS / iOS 27's MetalFX; taken from the origin");
     }
-    static int dlss_log = -1, reset_drs = -1, mv_fx = 1, mv_fy = 1, jit_fx = 1, jit_fy = 1, dlss_logged = 0;
-    if (dlss_log < 0) {
-        const char *le = getenv("DM_NVN_DLSS_LOG"); dlss_log = le && atoi(le);
-        const char *re = getenv("DM_NVN_DLSS_RESET_DRS"); reset_drs = re && atoi(re);
-        const char *mf = getenv("DM_NVN_DLSS_MV_FLIP");
-        if (mf) { if (strchr(mf, 'x') || strchr(mf, 'X')) mv_fx = -1; if (strchr(mf, 'y') || strchr(mf, 'Y')) mv_fy = -1; }
-        const char *jf = getenv("DM_NVN_DLSS_JITTER_FLIP");
-        if (jf) { if (strchr(jf, 'x') || strchr(jf, 'X')) jit_fx = -1; if (strchr(jf, 'y') || strchr(jf, 'Y')) jit_fy = -1; }
-    }
-    const int drs_changed = e->last_iw && (e->last_iw != iw || e->last_ih != ih);
-    const int reset = c->reset || e->fresh || (reset_drs && drs_changed);
-    e->fresh = 0; e->last_iw = iw; e->last_ih = ih;
-    if (dlss_log && (dlss_logged < 5 || drs_changed)) {
-        dlss_logged++;
-        MLOG("DLSS eval: %lux%lu → %lux%lu mv=(%.3f,%.3f) jit=(%.4f,%.4f) exp=%.3f flags=%#x reset=%d drs_chg=%d",
-             (unsigned long)iw, (unsigned long)ih, (unsigned long)sc.outputWidth, (unsigned long)sc.outputHeight,
-             a.mv[0] * mv_fx, a.mv[1] * mv_fy, a.jitter[0] * jit_fx, a.jitter[1] * jit_fy, a.pre_exposure, a.flags, reset, drs_changed);
-    }
+    const int reset = c->reset || e->fresh; e->fresh = 0;
     // Match the scaler's RGB extent. The record's ow/oh retain the builder's original size after NetworkResize (Star Fox: 1920x1080 builder, 960x540 output texture).
     id<MTLBuffer> alpha_pb = nil; size_t alpha_po = 0; NSUInteger ow = sc.outputWidth, oh = sc.outputHeight;
     if (keep_alpha) {
@@ -28657,43 +28489,6 @@ static void dlss_eval(const p_dlss *c) {
             p[8] = sx + 0.5f; p[9] = sy + 0.5f; p[10] = sx + iw - 0.5f; p[11] = sy + ih - 0.5f;
         }
     }
-    id<MTLBuffer> react_b = nil; size_t react_po = 0, react_qo = 0;
-    id<MTLTexture> react_prev = nil, react_next = nil;
-    id<MTLComputePipelineState> react_ps = nil;
-    if (e->synth && !bias) {
-        if (!e->synth_mask) {
-            MTLTextureUsage ru = MTLTextureUsageShaderRead | MTLTextureUsageShaderWrite;
-            if (@available(macOS 27.0, iOS 27.0, *)) ru |= sc.reactiveMaskTextureUsage;
-#pragma clang diagnostic push
-#pragma clang diagnostic ignored "-Wdeprecated-declarations"
-            else ru |= sc.reactiveTextureUsage;
-#pragma clang diagnostic pop
-            MTLTextureDescriptor *md = [MTLTextureDescriptor texture2DDescriptorWithPixelFormat:MTLPixelFormatR8Unorm width:sc.inputWidth height:sc.inputHeight mipmapped:NO];
-            md.storageMode = MTLStorageModePrivate; md.hazardTrackingMode = m4_tex_hazard(); md.usage = ru;
-            e->synth_mask = [g_dev newTextureWithDescriptor:md];
-            MTLTextureDescriptor *dd = [MTLTextureDescriptor texture2DDescriptorWithPixelFormat:MTLPixelFormatR32Float width:sc.inputWidth height:sc.inputHeight mipmapped:NO];
-            dd.storageMode = MTLStorageModePrivate; dd.hazardTrackingMode = m4_tex_hazard(); dd.usage = MTLTextureUsageShaderRead | MTLTextureUsageShaderWrite;
-            for (int k = 0; k < 2; k++) e->prev_dep[k] = [g_dev newTextureWithDescriptor:dd];
-            if (e->synth_mask && e->prev_dep[0] && e->prev_dep[1]) {
-                res_add(e->synth_mask); res_add(e->prev_dep[0]); res_add(e->prev_dep[1]); res_commit();
-            } else {
-                e->synth = 0;
-            }
-        }
-        if (e->synth && (react_ps = dlss_reactive_pso())) {
-            int first_prev = reset || !e->prev_dep_idx;
-            int cur_i = e->prev_dep_idx & 1, next_i = cur_i ^ 1;
-            e->prev_dep_idx = next_i + 2;
-            react_prev = e->prev_dep[cur_i]; react_next = e->prev_dep[next_i];
-            bias = e->synth_mask; a.base[DLSS_BIAS][0] = a.base[DLSS_BIAS][1] = 0;
-            react_po = arena_alloc(32, &react_b); react_qo = react_po + 16;
-            float *rp = (float *)((uint8_t *)react_b.contents + react_po);
-            uint32_t *rq = (uint32_t *)((uint8_t *)react_b.contents + react_qo);
-            rp[0] = (float)iw; rp[1] = (float)ih; rp[2] = a.mv[0] * mv_fx; rp[3] = a.mv[1] * mv_fy;
-            rq[0] = (uint32_t)first_prev; rq[1] = (uint32_t)a.base[DLSS_DEPTH][0]; rq[2] = (uint32_t)a.base[DLSS_DEPTH][1];
-            rq[3] = (uint32_t)((a.flags & DLSS_F_DEPTH_INVERTED) != 0);
-        }
-    }
     int dlss_full = !a.base[DLSS_OUTPUT][0] && !a.base[DLSS_OUTPUT][1] && ow == out.width && oh == out.height;
     if (!dlss_full) ua_before_read(c->tex[DLSS_OUTPUT], out);
     fam_prepare_write(out, dlss_full);
@@ -28701,22 +28496,6 @@ static void dlss_eval(const p_dlss *c) {
     // On the real command buffer, the scaler's state set with it: on the encoding thread when it runs (the recording's stand-in has none of MetalFX's calls), where a later
     // evaluation through the same scaler may already have been recorded
     void (^encode_scaler)(id<MTL4CommandBuffer>) = ^(id<MTL4CommandBuffer> cb) {
-        if (react_ps && bias) {
-            id<MTL4ComputeCommandEncoder> ce = [cb computeCommandEncoder];
-            [ce barrierAfterQueueStages:MTLStageAll beforeStages:MTLStageDispatch visibilityOptions:resource_vis()];
-            [ce setArgumentTable:g_dlss_react_at];
-            [g_dlss_react_at setTexture:dep.gpuResourceID atIndex:0];
-            [g_dlss_react_at setTexture:mot.gpuResourceID atIndex:1];
-            [g_dlss_react_at setTexture:react_prev.gpuResourceID atIndex:2];
-            [g_dlss_react_at setTexture:bias.gpuResourceID atIndex:3];
-            [g_dlss_react_at setTexture:react_next.gpuResourceID atIndex:4];
-            [g_dlss_react_at setAddress:react_b.gpuAddress + react_po atIndex:0];
-            [g_dlss_react_at setAddress:react_b.gpuAddress + react_qo atIndex:1];
-            [ce setComputePipelineState:react_ps];
-            [ce dispatchThreadgroups:MTLSizeMake((iw + 15) / 16, (ih + 15) / 16, 1) threadsPerThreadgroup:MTLSizeMake(16, 16, 1)];
-            [ce barrierAfterStages:MTLStageDispatch beforeQueueStages:MTLStageAll visibilityOptions:resource_vis()];
-            [ce endEncoding];
-        }
         sc.colorTexture = col; sc.depthTexture = dep; sc.motionTexture = mot; sc.outputTexture = out; sc.exposureTexture = expo; sc.reactiveMaskTexture = bias;
         sc.inputContentWidth = iw; sc.inputContentHeight = ih;
         if (@available(macOS 27.0, iOS 27.0, *)) {   // the rectangles' corners: all at the origin on the game seen, so an older system loses nothing there
@@ -28726,8 +28505,8 @@ static void dlss_eval(const p_dlss *c) {
             if (bias) { sc.reactiveMaskContentOffsetX = (NSUInteger)a.base[DLSS_BIAS][0]; sc.reactiveMaskContentOffsetY = (NSUInteger)a.base[DLSS_BIAS][1]; }
             sc.outputOffsetX = (NSUInteger)a.base[DLSS_OUTPUT][0]; sc.outputOffsetY = (NSUInteger)a.base[DLSS_OUTPUT][1];
         }
-        sc.motionVectorScaleX = a.mv[0] * mv_fx; sc.motionVectorScaleY = a.mv[1] * mv_fy;
-        sc.jitterOffsetX = a.jitter[0] * jit_fx; sc.jitterOffsetY = a.jitter[1] * jit_fy;
+        sc.motionVectorScaleX = a.mv[0]; sc.motionVectorScaleY = a.mv[1];
+        sc.jitterOffsetX = a.jitter[0]; sc.jitterOffsetY = a.jitter[1];
         sc.preExposure = a.pre_exposure;
         sc.depthReversed = (a.flags & DLSS_F_DEPTH_INVERTED) != 0;
         sc.reset = reset;
@@ -30497,21 +30276,6 @@ static MTLViewport present_viewport(double pw, double ph, double dw, double dh) 
     if (fabs((dw / dh) / (pw / ph) - 1) < 0.01) vp = (MTLViewport){0, 0, dw, dh, 0, 1};
     return vp;
 }
-static MTLViewport present_fill_viewport(NSUInteger r[4], double pw, double ph, double dw, double dh) {
-    const char *fs = getenv("DM_FILL_SCREEN");
-    if (fs && atoi(fs) != 0 && dw > 0 && dh > 0 && pw > 0 && ph > 0) {
-        double da = dw / dh, pa = pw / ph;
-        if (da > pa + 0.01) {
-            NSUInteger nh = (NSUInteger)llround((double)r[3] * (pa / da));
-            if (nh >= 1 && nh < r[3]) { r[1] += (r[3] - nh) / 2; r[3] = nh; }
-        } else if (pa > da + 0.01) {
-            NSUInteger nw = (NSUInteger)llround((double)r[2] * (da / pa));
-            if (nw >= 1 && nw < r[2]) { r[0] += (r[2] - nw) / 2; r[2] = nw; }
-        }
-        return (MTLViewport){0, 0, dw, dh, 0, 1};
-    }
-    return present_viewport(pw, ph, dw, dh);
-}
 // The shape the picture is shown in, whatever part of the texture it comes from. The Switch's compositor stretches a buffer's crop to the layer, so a crop only picks texels: Super
 // Mario Galaxy 2 draws its storybook cutscenes anamorphically into 1200x960 of a 1920x1080 swapchain (800x640 handheld). The layer fills the display, 16:9, unless the game sized it
 // (vi::CreateLayer with a size, hle_vi.c). A screen of another shape than 16:9 (DM_SCREEN_ASPECT, loader.c) counts only for a crop or a texture of its shape: only builds with
@@ -30541,7 +30305,7 @@ static int present_encode(id<MTLCommandBuffer> cb, id<MTLTexture> src, id<MTLTex
     NSUInteger r[4]; if (!present_crop_rect(src, crop, r)) return 0;
     double dw = dst.width, dh = dst.height, pw, ph;
     present_shape(src, crop, &pw, &ph);
-    MTLViewport vp = present_fill_viewport(r, pw, ph, dw, dh);
+    MTLViewport vp = present_viewport(pw, ph, dw, dh);
     NSUInteger cx = r[0], cy = r[1], cw = r[2], ch = r[3];
     static uint64_t last_crop[8]; uint64_t meta[8] = {src.width, src.height, cx, cy, cw, ch, dst.width, dst.height};
     if (memcmp(meta, last_crop, sizeof meta)) { memcpy(last_crop, meta, sizeof meta);
@@ -30945,7 +30709,7 @@ static int present_encode_m4(id<MTL4CommandBuffer> cb, id<MTLTexture> src, id<MT
     id<MTLRenderPipelineState> ps = present_pipeline(dst.pixelFormat, route);
     double dw = dst.width, dh = dst.height, pw, ph;
     present_shape(src, crop, &pw, &ph);
-    MTLViewport vp = present_fill_viewport(r, pw, ph, dw, dh);
+    MTLViewport vp = present_viewport(pw, ph, dw, dh);
     int full = vp.originX == 0 && vp.originY == 0 && vp.width == dw && vp.height == dh;
     int flipped = t_present_origin_ll, wrote = 0;
     static int direct_ok = -1; if (direct_ok < 0) { const char *e = getenv("DM_FX_DIRECT"); direct_ok = !(e && !strcmp(e, "0")); }
@@ -31327,11 +31091,13 @@ static int present_now(id<MTLTexture> src, uint64_t serial, double period, uint6
 #if TARGET_OS_SIMULATOR   // The iOS simulator SDK has no presentation-time callback and no minimum display duration (used only for picture acceptance, display-link ticks are not counted)
     (void)period; [dr present];
 #else
+    uint64_t pipeline_token = dm_pipeline_present_token ? dm_pipeline_present_token() : 0;
     uint64_t pn = ticket;   // Record the present time by the game's present sequence number (ticket number): hle's present statistics are taken by "the game's nth present"; in the display link path the actual present count != the game's present count (old frames get merged and dropped)
     if (!g_fg_owing) [dr addPresentedHandler:^(id<MTLDrawable> d) {   // Actual presentation time (the time this frame is really put on screen, CACurrentMediaTime base)
         CFTimeInterval tt = d.presentedTime;
         nvn_present_history_put(&g_present_history, pn, tt > 0 ? tt : NVN_PRESENT_UNTIMED);
         pres_seen(pn, tt);
+        if (pipeline_token && dm_pipeline_presented) dm_pipeline_presented(pipeline_token, frame, tt);
     }];
     // Each frame is displayed for at least one present period: when the GPU completion time jitters around a 120 Hz refresh boundary, the paired "25 ms + 8.33 ms" stutter no longer appears
     if (target_ts > 0) [dr present];

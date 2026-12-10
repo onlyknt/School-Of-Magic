@@ -6,6 +6,8 @@
 // Paths look like "rom:/data/x". FileHandle / DirectoryHandle are 8 bytes passed by value, here they store the host fd (FH_OUT) / DIR*.
 // Struct layout follows the public Horizon ABI: DirectoryEntry = {char name[0x301], pad[3], s8 type, pad[3], s64 size} (0x310 bytes).
 #include "hle.h"
+#include "pipeline_telemetry.h"
+#include "pipeline_telemetry_fallbacks.inc"
 #include "account_users.h"
 #include <mach/mach.h>
 #include "front.h"
@@ -119,12 +121,18 @@ __attribute__((weak)) void front_save_failed(int err) { LOG("front_save_failed(e
 // The path is the one the file was opened by: a host file's per descriptor (g_fdpath), a packed RomFS image entry's per mount and entry (g_imgpath, one array per mount at its first
 // logged open), as an image handle is no descriptor. Every open of an image entry is the same handle, so an entry open twice at once under two spellings logs the latest one.
 // The first open of either kind opens the log, as a game may read its RomFS before it opens any host file
-static FILE *g_fslog; static char *g_fdpath[4096]; static char **g_imgpath[MAX_MOUNT]; static _Atomic int g_fslog_ready; static pthread_mutex_t g_fslog_lock = PTHREAD_MUTEX_INITIALIZER;
+static FILE *g_fslog, *g_fstrace; static char *g_fdpath[4096]; static char **g_imgpath[MAX_MOUNT]; static _Atomic int g_fslog_ready; static pthread_mutex_t g_fslog_lock = PTHREAD_MUTEX_INITIALIZER;
 static void fslog_init(void) {   // under the lock: another thread's first open waits until the log is open, and its path is noted in it
     if (atomic_load_explicit(&g_fslog_ready, memory_order_acquire)) return;
     pthread_mutex_lock(&g_fslog_lock);
     if (!atomic_load_explicit(&g_fslog_ready, memory_order_relaxed)) {
         const char *e = getenv("DM_FSLOG"); if (e && !(g_fslog = fopen(e, "w"))) die("cannot open DM_FSLOG %s", e);
+        const char *t = getenv("DM_FS_TRACE");
+        if (t && !(g_fstrace = fopen(t, "w"))) die("cannot open DM_FS_TRACE %s", t);
+        if (g_fstrace) {
+            setvbuf(g_fstrace, NULL, _IOLBF, 0);
+            fprintf(g_fstrace, "start_ns\tend_ns\tthread\tsource\tdevice\tinode\tmount_generation\tlogical_offset\tphysical_offset\trequested\tbounded\tactual\tresult\tbackend\twait_ns\n");
+        }
         if (g_fslog) setvbuf(g_fslog, NULL, _IOLBF, 0);   // line-buffered: runs end at the time-limit alarm or a crash, which never flush stdio
         atomic_store_explicit(&g_fslog_ready, 1, memory_order_release);
     }
@@ -2086,11 +2094,17 @@ HLE_FORCE("_ZN2nn2fs8ReadFileEPmNS0_10FileHandleElPvm", "fsp-srv → pread(2)", 
     SDK_HANDLE(h, "_ZN2nn2fs8ReadFileEPmNS0_10FileHandleElPvm", Result (*)(size_t *, uint64_t, int64_t, void *, size_t), RES_FAIL, out, h, off, buf, sz);
     h = FH_IN(h);
     if (!h) { *out = 0; return RES_FAIL; }   // a file handle is an fd; 0 is stdin and never a file the game opened: the null handle the game keeps using after a failed open
+    fslog_init();
+    uint64_t read_start = g_fstrace ? now_ns() : 0;
+    size_t requested = sz;
+    const char *backend = "pread";
+    uint64_t source_gen = 0;
     size_t got = 0; int reprep = 0, fd = (int)h; int64_t base = 0;
     vf_pair_t *vfp = NULL; int vf_is_arh = 0; char vf_lpath[600] = "";
     if (IMG_H(h)) {   // an image entry: read the image's descriptor at the entry's offset, never past its end
         const img_ent *x = &g_mnt[IMG_M(h)].img->e[IMG_K(h)];
         fd = g_mnt[IMG_M(h)].img->fd; base = (int64_t)x->a;
+        source_gen = atomic_load(&g_mnt[IMG_M(h)].mount_gen);
         sz = off < 0 || (uint64_t)off >= x->b ? 0 : (size_t)(x->b - off) < sz ? (size_t)(x->b - off) : sz;
     } else if (VF_H(h)) {
         if (!vf_handle_pin(h, &vfp, &vf_is_arh)) { *out = 0; return RES_FAIL; }
@@ -2099,13 +2113,37 @@ HLE_FORCE("_ZN2nn2fs8ReadFileEPmNS0_10FileHandleElPvm", "fsp-srv → pread(2)", 
         if (g_fslog) snprintf(vf_lpath, sizeof vf_lpath, "%s:%s.%s", vfp->mnt_name, vfp->stem, vf_is_arh ? "arh" : "ard");
     }
     dm_guest_write_prepare(buf, sz);   // The destination may be a texture pool page write-protected by the graphics layer: a kernel write to a read-only page returns EFAULT instead of page-faulting, so unprotect and mark dirty first
+    // One logical guest ReadFile request is a single-request batch, including backend
+    // retries/chunks. Exclude destination preparation and verbose per-read logging.
+    DM_PIPELINE_SCOPE(io_span, DM_PIPELINE_IO, vfp ? "guest-read-request-virtual" : "guest-read-request-backend", sz);
     Result rr;
     if (vfp) {
+        backend = "virtual";
         if (vf_is_arh) { if (sz) memcpy(buf, vfp->idx + (uint64_t)off, sz); got = sz; rr = RES_OK; }
         else rr = vf_read_ard(vfp, off, buf, sz, &got);
         vf_pair_unref(vfp);
     } else {
-        rr = read_at(fd, base + off, buf, sz, &got, &reprep);
+        rr = read_at(fd, sz ? base + off : 0, buf, sz, &got, &reprep);
+    }
+    io_span.value = rr == RES_OK ? (int64_t)got : -1;
+    io_span.status = rr == RES_OK ? "ok" : "failed-bytes-unknown";
+    dm_pipeline_scope_end(&io_span);
+    if (g_fstrace) {
+        uint64_t end = now_ns(), tid = 0; pthread_threadid_np(NULL, &tid);
+        char source[4096] = "?";
+        struct stat identity = {0};
+        if (VF_H(h)) strlcpy(source, "virtual", sizeof source);
+        else { fcntl(fd, F_GETPATH, source); fstat(fd, &identity); }
+        pthread_mutex_lock(&g_fslog_lock);
+        // Failed reads may have partially modified the pread destination; -1
+        // means actual bytes are unknown, not a fabricated zero-byte read.
+        fprintf(g_fstrace, "%llu\t%llu\t%llu\t%s\t%llu\t%llu\t%llu\t%lld\t%lld\t%zu\t%zu\t%lld\t%u\t%s\t%llu\n",
+                (unsigned long long)read_start, (unsigned long long)end, (unsigned long long)tid,
+                source, (unsigned long long)identity.st_dev, (unsigned long long)identity.st_ino,
+                (unsigned long long)source_gen, (long long)off, (long long)(sz ? base + off : 0),
+                requested, sz, rr == RES_OK ? (long long)got : -1ll,
+                rr, backend, 0ull);
+        pthread_mutex_unlock(&g_fslog_lock);
     }
     if (rr != RES_OK) return rr;
     *out = got;

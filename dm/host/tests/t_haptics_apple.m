@@ -74,18 +74,23 @@ static void test_dispatch_after(dispatch_time_t when, dispatch_queue_t target, d
 @interface TestPlayer : NSObject
 @property BOOL loopEnabled, isMuted;
 @property int starts, stops;
-@property NSMutableArray<NSNumber *> *levels;
+@property NSMutableArray<NSNumber *> *levels, *sharpness, *times;
+@property NSTimeInterval startTime;
 @property BOOL failStart, failSend, raiseSend;   // raiseSend: the engine stopped under the player, as Core Haptics reports it, by raising
 @end
 @implementation TestPlayer
-- (instancetype)init { if ((self = [super init])) _levels = [NSMutableArray new]; return self; }
-- (BOOL)startAtTime:(NSTimeInterval)t error:(NSError **)e { (void)t; (void)e; self.starts++; return !self.failStart; }
+- (instancetype)init { if ((self = [super init])) { _levels = [NSMutableArray new]; _sharpness = [NSMutableArray new]; _times = [NSMutableArray new]; } return self; }
+- (BOOL)startAtTime:(NSTimeInterval)t error:(NSError **)e { (void)e; self.startTime = t; self.starts++; return !self.failStart; }
 - (BOOL)stopAtTime:(NSTimeInterval)t error:(NSError **)e { (void)t; (void)e; self.stops++; return YES; }
 - (BOOL)sendParameters:(NSArray<CHHapticDynamicParameter *> *)p atTime:(NSTimeInterval)t error:(NSError **)e {
     (void)t; (void)e;
     if (self.raiseSend) [NSException raise:@"com.apple.CoreHaptics" format:@"-[CHHapticEngine checkEngineRunning:]: self.running"];
     if (self.failSend) return NO;
-    for (CHHapticDynamicParameter *v in p) if ([v.parameterID isEqual:CHHapticDynamicParameterIDHapticIntensityControl]) [self.levels addObject:@(v.value)];
+    [self.times addObject:@(t)];
+    for (CHHapticDynamicParameter *v in p) {
+        if ([v.parameterID isEqual:CHHapticDynamicParameterIDHapticIntensityControl]) [self.levels addObject:@(v.value)];
+        if ([v.parameterID isEqual:CHHapticDynamicParameterIDHapticSharpnessControl]) [self.sharpness addObject:@(v.value)];
+    }
     return YES;
 }
 @end
@@ -94,6 +99,8 @@ static void test_dispatch_after(dispatch_time_t when, dispatch_queue_t target, d
 @property(copy) void (^resetHandler)(void);
 @property(copy) void (^stoppedHandler)(CHHapticEngineStoppedReason);
 @property TestPlayer *testPlayer;
+@property NSMutableArray<TestPlayer *> *detailPlayers;
+@property NSTimeInterval clockOrigin;
 @property int starts, stops;
 @property BOOL fail;
 @property BOOL failPattern, failPlayer, failSend, handlersAtStart, resetDuringStart, noAdvanced, broken;
@@ -102,7 +109,7 @@ static void test_dispatch_after(dispatch_time_t when, dispatch_queue_t target, d
 @property(copy) void (^startingReset)(void);
 @end
 @implementation TestEngine
-- (NSTimeInterval)currentTime { return now(); }   // an engine's clock runs like the host's
+- (NSTimeInterval)currentTime { return now() - self.clockOrigin; }   // same rate, potentially different origin
 - (BOOL)startAndReturnError:(NSError **)e {
     self.starts++; self.handlersAtStart = self.resetHandler && self.stoppedHandler;
     self.startingReset = self.resetHandler;
@@ -118,6 +125,8 @@ static void test_dispatch_after(dispatch_time_t when, dispatch_queue_t target, d
         self.broken = YES; return nil;
     }
     self.testPlayer = [TestPlayer new]; self.testPlayer.failStart = self.failPlayer; self.testPlayer.failSend = self.failSend;
+    if (!self.detailPlayers) self.detailPlayers = [NSMutableArray new];
+    [self.detailPlayers addObject:self.testPlayer];
     return (id)self.testPlayer;
 }
 - (id<CHHapticPatternPlayer>)createPlayerWithPattern:(CHHapticPattern *)p error:(NSError **)e {
@@ -1289,6 +1298,85 @@ int main(void) { @autoreleasepool {
         [registry removeAllObjects];
     }
 
+    // Exercise the actual phone subclass, not the legacy single mixed-level engine above.
+    {
+        __block TestEngine *phone = [TestEngine new]; phone.clockOrigin = now() - 2;
+        dispatch_sync(queue, ^{
+            channels[0] = [NSMutableArray new];
+            DmPhoneChannel *c = [DmPhoneChannel new]; c.player = 0; c.motor = -1; c.target = @"test phone detail";
+            c.createEngine = ^CHHapticEngine *(NSError **e) { (void)e; return (id)phone; };
+            [channels[0] addObject:c]; gain = 1; rumble_min = 0.5f;
+            dm_haptics_route(0, 1);
+        }); drain();
+        dm_vibration_update input[] = {{0, 0, {0.02f, 80, 0.03f, 640}}, {0, 1, {0.04f, 160, 0.05f, 1000}}};
+        dm_haptics_send(input, 2); drain();
+        assert(phone.starts == 1 && phone.detailPlayers.count == 4 && phone.plainPlayers == 0);
+        for (int i = 0; i < 4; i++) {
+            TestPlayer *p = phone.detailPlayers[i];
+            assert(p.starts == 1 && p.loopEnabled && !p.isMuted);
+            assert(p.levels.firstObject.floatValue == 0);   // safe startup; controls are outside the loop
+            assert(fabsf(p.levels.lastObject.floatValue - (0.02f + i * 0.01f)) < 1e-6f);   // no controller dead-zone
+            assert(fabs(p.times.lastObject.doubleValue - 2.008) < 1e-6);
+        }
+        assert(phone.detailPlayers[0].sharpness.lastObject.floatValue < phone.detailPlayers[2].sharpness.lastObject.floatValue);
+        assert(phone.detailPlayers[1].sharpness.lastObject.floatValue < phone.detailPlayers[3].sharpness.lastObject.floatValue);
+        NSUInteger unchanged = phone.detailPlayers[0].levels.count;
+        advance(0.005); input[0].value.frequency_high = 900;
+        dm_haptics_send(input, 2); drain();
+        assert(phone.detailPlayers[0].levels.count == unchanged && phone.plainPlayers == 0);
+        advance(0.005); input[1].value.amplitude_high = 0.5f;
+        dm_haptics_send(input, 2); drain();
+        TestPlayer *impact = phone.testPlayer;
+        assert(phone.plainPlayers == 1 && impact.starts == 1 && fabs(impact.startTime - 2.018) < 1e-6);
+        double rising = phone.detailPlayers[3].times.lastObject.doubleValue;
+        advance(0.005); input[1].value.amplitude_high = 0;
+        dm_haptics_send(input, 2); drain();
+        assert(phone.detailPlayers[3].levels.lastObject.floatValue == 0);
+        assert(fabs(phone.detailPlayers[3].times.lastObject.doubleValue - rising - 0.005) < 1e-6);
+        assert(phone.plainPlayers == 1);   // falling edges and small changes do not click
+        advance(2); assert(phone.stops == 0);   // held low band survives without game updates
+        dm_haptics_set_enabled(0); drain();
+        for (TestPlayer *p in phone.detailPlayers) assert(p.stops > 0);
+        assert(impact.stops > 0 && phone.stops > 0);   // cancel scheduled work immediately, not after the lead
+        dm_haptics_set_enabled(1); drain(); assert(dm_haptics_actual(0, 0).amplitude_low == 0);
+        send_pair(0.3f, 0); assert(phone.detailPlayers.count == 8);   // reuse the engine, but recreate all four players
+        phone.resetHandler(); drain();   // reset discards players and requires a fresh guest signal
+        assert(dm_haptics_actual(0, 0).amplitude_low == 0 && phone.stops > 0);
+        for (TestPlayer *p in phone.detailPlayers) assert(p.stops > 0);
+        send_pair(0.2f, 0); assert(phone.detailPlayers.count == 12);
+        dm_haptics_suspend(DM_HAPTICS_INACTIVE, 1); drain(); assert(phone.stops > 0);
+        dm_haptics_suspend(DM_HAPTICS_INACTIVE, 0); drain();
+        int starts = phone.starts;
+        dispatch_sync(queue, ^{
+            dm_haptic_state stale = {0, dm_haptics_epoch(0), {{0.5f,160,0,320},{0,160,0,320}}};
+            dm_haptics_route(0, 1); apply(stale);
+        }); drain(); assert(phone.starts == starts);   // old epoch cannot restart the engine
+        int impacts = phone.plainPlayers;
+        dispatch_sync(queue, ^{
+            dm_vibration_update v = {0, 0, {0.2f,160,0,320}}; dm_haptics_send(&v, 1);
+            atomic_fetch_add(&testTime, 100000000ull);   // simulate a queue/startup stall
+        }); drain();
+        assert(phone.detailPlayers.count == 16 && phone.plainPlayers == impacts);   // stale onset suppressed, continuous survives
+        // A failed phone player follows the shared backoff, clearing the guest state rather than reviving a stale effect.
+        phone.detailPlayers[12].raiseSend = YES;
+        send_pair(0.4f, 0);
+        assert(dm_haptics_actual(0, 0).amplitude_low == 0);
+        dispatch_sync(queue, ^{
+            DmPhoneChannel *c = (id)channels[0].firstObject;
+            assert(!c.engine && !c.bands && !c.impact && c.retryAfter > now());
+        });
+        phone = [TestEngine new]; phone.clockOrigin = now() - 2;
+        send_pair(0.4f, 0); assert(phone.starts == 0 && dm_haptics_actual(0, 0).amplitude_low == 0);
+        advance(1.01); send_pair(0.4f, 0); assert(phone.detailPlayers.count == 4);
+        phone.stoppedHandler(CHHapticEngineStoppedReasonAudioSessionInterrupt); drain();
+        assert(dm_haptics_actual(0, 0).amplitude_low == 0 && phone.stops > 0);
+        send_pair(0.4f, 0); assert(phone.detailPlayers.count == 8);
+        send_pair(0, 0); advance(1.01);
+        dispatch_sync(queue, ^{ assert(!((DmPhoneChannel *)channels[0].firstObject).bands); });
+        dm_haptics_apple_controller(0, nil); drain();
+        dispatch_sync(queue, ^{ gain = 1; rumble_min = 0; });
+    }
+
     dm_haptics_apple_shutdown();
-    puts("Apple haptics: channels, pulses, idle release, startup handlers, engine replacement, backoff, stale callbacks, plain players, Joy-Con recovery and lifetime, the DualSense's handles, level cutoff, DualShock 4, Pro Controller, 8BitDo, Stadia and Luna report routes passed");
+    puts("Apple haptics: phone bands/timing/onsets/lifecycle, channels, pulses, idle release, startup handlers, engine replacement, backoff, stale callbacks, plain players, Joy-Con recovery and lifetime, the DualSense's handles, level cutoff, DualShock 4, Pro Controller, 8BitDo, Stadia and Luna report routes passed");
 } }

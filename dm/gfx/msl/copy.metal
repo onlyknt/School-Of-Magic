@@ -18,34 +18,3 @@ fragment D fsd(V in [[stage_in]], depth2d<float> t [[texture(0)]], sampler s [[s
 struct DS { float d [[depth(any)]]; uint s [[stencil]]; };
 fragment DS fsds(V in [[stage_in]], depth2d<float> t [[texture(0)]], texture2d<uint> ts [[texture(1)]], constant float4 *p [[buffer(0)]]) {
   float2 st = p[0].xy + (in.p.xy - p[1].xy) * p[0].zw; DS o; o.d = t.read(uint2(st)); o.s = ts.read(uint2(st)).r; return o; }
-// Synthesize a MetalFX reactive mask from depth disocclusion when the game provides no bias mask:
-// p = (iw, ih, mv_scale_x, mv_scale_y), q = (reset, off_x, off_y, depth_reversed)
-kernel void dlss_reactive(uint2 gid [[thread_position_in_grid]],
-                          depth2d<float> cur_dep [[texture(0)]],
-                          texture2d<float> mot [[texture(1)]],
-                          texture2d<float> prev_dep [[texture(2)]],
-                          texture2d<float, access::write> out_mask [[texture(3)]],
-                          texture2d<float, access::write> next_dep [[texture(4)]],
-                          constant float4 &p [[buffer(0)]],
-                          constant uint4 &q [[buffer(1)]]) {
-  if (gid.x >= uint(p.x) || gid.y >= uint(p.y)) return;
-  uint2 c = gid + q.yz;
-  float d = cur_dep.read(c);
-  next_dep.write(float4(d, 0, 0, 1), gid);
-  if (q.x != 0) { out_mask.write(float4(0), gid); return; }
-  float2 mv = mot.read(c).xy * p.zw;
-  int2 sz = int2(int(p.x) - 1, int(p.y) - 1);
-  int2 rp = clamp(int2(round(float2(gid) + mv)), int2(0), sz);
-  float pd = prev_dep.read(uint2(rp)).r;
-  for (int dy = -1; dy <= 1; dy++) {
-    for (int dx = -1; dx <= 1; dx++) {
-      uint2 np = uint2(clamp(int2(gid) + int2(dx, dy), int2(0), sz));
-      float v = prev_dep.read(np).r;
-      pd = q.w ? max(pd, v) : min(pd, v);
-    }
-  }
-  float delta = q.w ? (pd - d) : (d - pd);
-  float ratio = delta / max(d, 1e-4f);
-  float r = clamp((ratio - 0.05f) * 12.0f, 0.0f, 1.0f);
-  out_mask.write(float4(r, 0, 0, 1), gid);
-}

@@ -102,7 +102,6 @@ static void tv_attach(void);
 @property (nonatomic) BOOL launched;
 @property (nonatomic, strong) id tv;   // the TV scene accessory's registration (iOS 27)
 @property (nonatomic) BOOL customPicture;   // DM_VIEWPORT_CUSTOM: custom landscape viewport (DmLayout.h dm_layout_custom_picture)
-@property (nonatomic) BOOL fillScreen;      // DM_FILL_SCREEN: fill screen without black bars (aspect-fill crop in nvn_mtl.m)
 @property (nonatomic) CGFloat pictureScale, pictureX, pictureY;
 @property (nonatomic) BOOL partiallyOpen;   // an iPhone Duo's hinge half open (UIHingeInteraction, iOS 27.1)
 @property (nonatomic) NSInteger hingeStatus;
@@ -202,8 +201,6 @@ static void launcher_done(void) { [g_root startGame]; }
     dm_rotation_set(NULL);   // the launcher's pick (Play put it in the environment), a saved one with DM_LAUNCHER=0, or an env file's
     const char *custom = getenv("DM_VIEWPORT_CUSTOM");
     self.customPicture = custom && atoi(custom) != 0;
-    const char *fill = getenv("DM_FILL_SCREEN");
-    self.fillScreen = fill && atoi(fill) != 0;
     self.pictureScale = picture_number(getenv("DM_VIEWPORT_SCALE"), 1);
     self.pictureX = picture_number(getenv("DM_VIEWPORT_X"), 0);
     self.pictureY = picture_number(getenv("DM_VIEWPORT_Y"), 0);
@@ -245,8 +242,6 @@ static void launcher_done(void) { [g_root startGame]; }
     DmLayout layout = onTV ? dm_layout_pad_only(b) : dm_layout(b, gameInsets, self.partiallyOpen, division, g_picture_aspect);
     if (!onTV && self.customPicture)
         layout = dm_layout_custom_picture(layout, b, self.pictureScale, self.pictureX, self.pictureY);
-    else if (!onTV && self.fillScreen && !layout.separated)
-        layout.game = b;
     if (!onTV) self.game.frame = layout.game;
     layout.topSafeOnly = duoPortrait;
     NSString *line = [NSString stringWithFormat:@"%@, hinge %ld%s, divisions %@, picture %@, controls %@", onTV ? @"pad only (picture on the TV)" : layout.separated ? @"split" : layout.customPicture ? @"overlay, Custom" : @"overlay",
@@ -357,10 +352,6 @@ void front_picture_shape(int w, int h) {   // front.h: the views take the presen
 // dock (the operation mode change notification); while a TV shows the picture the game stays docked, and the choice applies when the TV is unplugged
 bool dm_setting_live(const char *env, const char *value) {
     if (!env || !g_root.game) return false;
-    if (!strcmp(env, "DM_FILL_SCREEN")) {
-        if (value) { g_root.fillScreen = atoi(value) != 0; [g_root.view setNeedsLayout]; }
-        return true;
-    }
     if (!strcmp(env, "DM_VIEWPORT_CUSTOM")) {
         if (value) { g_root.customPicture = atoi(value) != 0; [g_root.view setNeedsLayout]; }
         return true;
