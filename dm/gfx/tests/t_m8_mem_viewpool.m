@@ -73,7 +73,7 @@ int main(void) { @autoreleasepool {
 
         NvPkg *pk = tex_get(t.serial);
         CHECK("NvPkg exists and is resident", pk != nil && pk->tex != nil && resident(pk->tex));
-        g_treg[501].used = g_tu_now;
+        g_treg_hot[501].used = g_tu_now;
         mtl_sub_begin();
         g_tu_now += PKG_VOLATILE_DS + 10;
         uint64_t marked = pkg_mark_volatile_budget(NULL, PKG_VOLATILE_DS, UINT64_MAX);
@@ -88,7 +88,7 @@ int main(void) { @autoreleasepool {
         finish();
 
         // Mark volatile again and force MTLPurgeableStateEmpty to test re-upload fallback
-        g_treg[501].used = g_tu_now;
+        g_treg_hot[501].used = g_tu_now;
         mtl_sub_begin();
         g_tu_now += PKG_VOLATILE_DS + 10;
         pkg_mark_volatile_budget(NULL, PKG_VOLATILE_DS, UINT64_MAX);

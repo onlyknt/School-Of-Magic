@@ -92,7 +92,7 @@ typedef struct {
     uint64_t text_end, ro_off, data_off, key_page_off, key_page_size;   // From the rewriter fixups header
     uint64_t ue_malloc_vt;     // Unreal's FMallocBinned3 vtable, found by the rewriter (patch_nso.py, ue_malloc.py; hle_uemalloc.c); 0 = none
     unsigned ue_malloc_slot;   // the slot of its name getter, which names the slot layout
-    struct { char name[32]; uint64_t off; } ue_cvar[32];   // Unreal console variables found by their registered names (patch_nso.py, ue_cvar.py; UE_CVAR:<name>): each one's TAutoConsoleVariable
+    struct { char name[64]; uint64_t off; } ue_cvar[32];   // Unreal console variables found by their registered names (patch_nso.py, ue_cvar.py; UE_CVAR:<name>): each one's TAutoConsoleVariable (names run past 32 chars: SplineTraffic.MaxStationDistance)
     int n_ue_cvar;
     uint64_t fps_target_ptr;   // target rate at [main + fps_target_ptr] + fps_target_field (fps_target.py); 0 = none
     uint64_t lanoire_render_skip;   // native render-skip flag; the target field then holds L.A. Noire's clock in ticks/s
@@ -167,6 +167,9 @@ int svc_nro_deactivate(module_t *m);   // mark inactive under the memory map loc
 void dm_device_share(const void *p, uint64_t size, int share);   // guest memory a device maps (share 1) or no longer maps (0): Horizon's DeviceShared attribute, which refuses unmapping it (hle_svc.c)
 int dm_guest_file_active(void);   // 1 when the guest's memory reservation is file-backed (DM_GUEST_FILE, hle_svc.c)
 int dm_is_guest_file_range(uintptr_t lo, size_t len);   // 1 file-backed inside guest AS, 0 anon inside guest AS, -1 outside guest AS
+int dm_guest_file_punch_range(uintptr_t lo, uintptr_t hi);   // punches the guest-file tier of [lo, hi) to holes (hle_svc.c): 1 when something was punched
+uint64_t dm_ue_heap_used(void);   // Unreal host malloc zone bytes in use (hle_uemalloc.c; apps without it read 0 via the weak stub)
+void dm_ue_zone_relief(void);   // returns the UE zone's free pages to the system (hle_uemalloc.c)
 void *module_sym(module_t *m, const char *name);
 int dm_sdk_modules(module_t **out, int max);   // modules holding Nintendo's SDK: sdk first, then subsdk0, subsdk1, ... (loader.c)
 int dm_sdk_major(void);   // SDK major version from the SDK modules' version string (loader.c); 0 = unknown

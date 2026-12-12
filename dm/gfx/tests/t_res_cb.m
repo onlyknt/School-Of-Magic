@@ -112,7 +112,7 @@ int main(void) { @autoreleasepool {
     mtl_sub_begin();
     uint64_t cuts = g_cuts; g_stat_draw += (uint64_t)cut_draws(); sub_cut();
     CHECK("the cut committed a segment", g_cuts == cuts + 1);
-    up_begin(); up_flush();
+    { size_t off; up_begin(); up_alloc(4096, &off); up_flush(); }   // a filled batch commits (an empty flush is discarded, Wave 9)
     CHECK("the submission completed", mtl_wait(mtl_sub_commit(), 5000000000ull));
     expect("a submission with a cut and an upload batch", 1, 3);
 

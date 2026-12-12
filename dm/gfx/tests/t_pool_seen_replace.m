@@ -27,7 +27,7 @@ static id<MTLBuffer> table(void) {
 }
 static void read_mark(int i) { pool_seen_gpu(); atomic_fetch_or((_Atomic uint32_t *)g_seen_buf.contents + i / 32, 1u << (i % 32)); }
 static int pixel_is(int i, uint8_t v) {
-    id<MTLTexture> t = (__bridge id<MTLTexture>)g_treg[i].view;
+    id<MTLTexture> t = (__bridge id<MTLTexture>)g_treg_hot[i].view;
     if (!t) return 0; // Do not resolve here: that would hide a failed pool walk.
     id<MTLBuffer> b = [g_dev newBufferWithLength:64 * 64 * 4 options:MTLResourceStorageModeShared];
     if (!b) return 0;
@@ -64,7 +64,7 @@ int main(void) { @autoreleasepool {
     CHECK(entry(old,10)==original,"previous table retains its original entry");
     (void)table();
     mtl_tex_release(&t[1]);
-    CHECK(g_treg[10].retired && !g_treg[10].view,"Finalize drops cached view while descriptor stays retired");
+    CHECK(g_treg[10].retired && !g_treg_hot[10].view,"Finalize drops cached view while descriptor stays retired");
     mtl_reg_tex(10,&t[2],NULL);
     id<MTLBuffer> retired=table();
     CHECK(pool_seen(10),"finalize-then-replace keeps the read mark");
@@ -75,7 +75,7 @@ int main(void) { @autoreleasepool {
     os_unfair_lock_lock(&g_rmu);
     g_walk_frame = atomic_load(&g_cur_frame); g_walk_req = POOL_REQ_BYTES; g_seen_sub = ~0ull; pool_seen_scan();
     os_unfair_lock_unlock(&g_rmu);
-    CHECK(pool_seen(30) && !g_treg[30].view && !g_treg[30].retired,"read ID past the read budget holds no texture yet");
+    CHECK(pool_seen(30) && !g_treg_hot[30].view && !g_treg[30].retired,"read ID past the read budget holds no texture yet");
     mtl_reg_tex(30,&t[6],NULL); id<MTLBuffer> waiting=table();
     CHECK(pool_seen(30),"replacing a read ID with no made texture keeps the read mark");
     CHECK(entry(waiting,30)!=dummy(waiting) && pixel_is(30,0x77),"its replacement materialized in first table");

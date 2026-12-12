@@ -94,7 +94,7 @@ int main(void) { @autoreleasepool {
     // Below the budget a texture this frame has no room for is made by a later walk: the dummy until then, and no stand-in
     mtl_reg_tex(10, &t[0], NULL);
     id<MTLBuffer> b0 = table(1);
-    CHECK(entry(b0, 10) == dummy(b0) && !g_treg[10].stand && !g_treg[10].view, "below the budget a texture left out holds the dummy");
+    CHECK(entry(b0, 10) == dummy(b0) && !g_treg[10].stand && !g_treg_hot[10].view, "below the budget a texture left out holds the dummy");
     CHECK(snap() && snap()->left > 0 && !snap()->over, "and its table goes on walking");
 
     // Past the budget no walk makes an unread texture. The table walks once more, and what it left out gets its stand-in
@@ -106,7 +106,7 @@ int main(void) { @autoreleasepool {
     id<MTLBuffer> b1 = table(0);
     if (on) { CHECK(g_stat_pool_builds == builds + 1 && snap()->over, "the budget filled: the table is walked once more"); builds++; }
     else CHECK(g_stat_pool_builds == builds, "DM_NVN_POOL_STANDIN=0: the registrations patch the table, with no walk");
-    CHECK(!g_treg[10].view && !tex_get(t[0].serial), "the walk makes no unread texture");
+    CHECK(!g_treg_hot[10].view && !tex_get(t[0].serial), "the walk makes no unread texture");
     if (on) {
         id<MTLTexture> s = stand(10);
         CHECK(s && entry(b1, 10) == g_treg[10].stand_rid && entry(b1, 10) != dummy(b1), "the texture left out holds its stand-in");
@@ -147,14 +147,14 @@ int main(void) { @autoreleasepool {
         CHECK(stand(10) && entry(b3, 10) == g_treg[10].stand_rid && level_is(stand(10), 0, 16 * 16 * 4, 64, 0x22), "another texture registered into the ID: its stand-in holds the new texture's levels");
         CHECK(entry(b1, 10) == rid0, "the earlier table keeps its entry");
     } else CHECK(entry(b3, 10) == dummy(b3), "DM_NVN_POOL_STANDIN=0: the dummy");
-    CHECK(!pool_seen(10) && !g_treg[10].view, "the ID is still unread, and its texture not made");
+    CHECK(!pool_seen(10) && !g_treg_hot[10].view, "the ID is still unread, and its texture not made");
 
     // The first read: the scan of the read bitmap makes the texture and writes it into the table in place, and the stand-in goes
     uint64_t first = g_first_stand, firstd = g_first_dummy;
     read_mark(10);
     id<MTLBuffer> b4 = table(0);
-    CHECK(g_treg[10].view && entry(b4, 10) == g_treg[10].view_rid && entry(b4, 10) != dummy(b4) && !g_treg[10].stand, "a read makes the texture, and the stand-in goes");
-    CHECK(level_is((__bridge id<MTLTexture>)g_treg[10].view, 0, 64 * 64 * 4, 256, 0x20), "the table names the texture itself");
+    CHECK(g_treg_hot[10].view && entry(b4, 10) == g_treg_hot[10].view_rid && entry(b4, 10) != dummy(b4) && !g_treg[10].stand, "a read makes the texture, and the stand-in goes");
+    CHECK(level_is((__bridge id<MTLTexture>)g_treg_hot[10].view, 0, 64 * 64 * 4, 256, 0x20), "the table names the texture itself");
     CHECK(on ? g_first_stand == first + 1 && g_first_dummy == firstd : g_first_stand == first && g_first_dummy == firstd + 1, "the first read is counted: it found a stand-in, or the dummy");
 
     // An emptied ID and an ID whose pool is finalized hold the dummy, and their stand-ins go

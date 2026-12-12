@@ -510,6 +510,35 @@ static unsigned g_shared_maps;   // under g_map_lock
 static int g_nmap;
 static hle_transfer_mapping *g_transfer_mappings;   // in-place service mappings, under g_map_lock
 static pthread_mutex_t g_map_lock = PTHREAD_MUTEX_INITIALIZER;
+// Punch the guest-file tier of [lo, hi) (whole host pages) for the replay layer: a GPU-only texture's
+// strictly interior pages (nvn_mtl.m guest_advise_reusable), whose CPU bytes are dead. The anonymous
+// tiers (heap/stack/alias anon) are skipped - MADV_FREE_REUSABLE covers those, and is a no-op on the
+// MAP_SHARED file tier. Under g_map_lock as guest_file_sweep's punches are, so no MapPhysicalMemory
+// opens a page while it is punched; the mapping stays (pages read 0, fault back only if the CPU writes
+// them again). Returns 1 when something was punched.
+int dm_guest_file_punch_range(uintptr_t lo, uintptr_t hi) {
+    if (!g_gf_n || !g_gf_punch || hi <= lo) return 0;
+    size_t pg = (size_t)getpagesize(); if (pg < 16384) pg = 16384;
+    lo = (lo + pg - 1) & ~(uintptr_t)(pg - 1); hi &= ~(uintptr_t)(pg - 1);
+    if (hi <= lo) return 0;
+    uintptr_t t_lo[3] = {g_heap_anon_lo, g_stack_anon ? g_stack_anon_lo : 0, g_alias_anon ? g_alias_anon_lo : 0};
+    uintptr_t t_hi[3] = {g_heap_anon_hi, g_stack_anon ? g_stack_anon_hi : 0, g_alias_anon ? g_alias_anon_hi : 0};
+    int punched = 0;
+    pthread_mutex_lock(&g_map_lock);
+    while (lo < hi) {
+        uintptr_t end = hi; int skip = 0;
+        for (int t = 0; t < 3; t++) {
+            if (t_hi[t] <= t_lo[t]) continue;
+            if (lo >= t_lo[t] && lo < t_hi[t]) { end = t_hi[t]; skip = 1; break; }
+            if (t_lo[t] > lo && t_lo[t] < end) end = t_lo[t];
+        }
+        if (end > hi) end = hi;
+        if (!skip && end > lo && dm_is_guest_file_range(lo, (size_t)(end - lo)) == 1) { guest_file_punch(lo, end); punched = 1; }
+        lo = end;
+    }
+    pthread_mutex_unlock(&g_map_lock);
+    return punched;
+}
 // In-flight stack placements handed out by dm_stack_alloc before the caller's svcMapMemory adds them to g_map:
 // prevents concurrent CreateThread / fiber setup from picking the same slot and hitting [RED] MapMemory refused.
 // Cleared on svcMapMemory (success or refusal) and used only as a pass-1 avoidance hint so a stale entry never causes OOM.

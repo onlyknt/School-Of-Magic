@@ -92,7 +92,7 @@ static void compute_case(NvShader *cs, id<MTLComputePipelineState> pso, int reve
 }
 // Cross-submission arena lifetime and repeated-table reuse: unchanged handle tables must emit
 // into the new submission's frame arena (never reading an earlier reclaimed arena slice) without
-// rebuilding or bumping g_psnap_gen, including across arena reclamation and unrelated registrations.
+// rebuilding or bumping g_htab_snap_gen, including across arena reclamation and unrelated registrations.
 static void cross_sub_case(NvShader *cs, id<MTLComputePipelineState> pso, const tex_t *unrelated_tex) {
     uint8_t *ubo = mem + 0x100;
     uint64_t handle = 1 | (1ull << 20);
@@ -107,20 +107,20 @@ static void cross_sub_case(NvShader *cs, id<MTLComputePipelineState> pso, const 
     CHECK(encode_args((id<MTLCommandEncoder>)ce, cs, 5, 0), "cross-sub 1 handle tables encoded");
     enc_c_args(ce, result.gpuAddress, 1); enc_c_dispatch(ce, MTLSizeMake(1, 1, 1), MTLSizeMake(1, 1, 1));
     uint64_t sub1_gpu = g_htab_last ? g_htab_last->gpu : 0;
-    uint64_t builds1 = g_stat_htab_builds, pgen1 = g_psnap_gen;
+    uint64_t builds1 = g_stat_htab_builds, pgen1 = g_htab_snap_gen;
     CHECK(builds1 == builds0 + 2, "initial submission builds texture and sampler handle tables once");
     CHECK(mtl_wait(mtl_sub_commit(), 5000000000ull) && !mtl_last_commit_error(), "cross-sub 1 completed");
     const float *p = result.contents;
     CHECK(p[0] == 1 && p[1] == 0 && p[2] == 0 && p[3] == 1, "cross-sub 1 reads red texture");
 
-    // Submission 2 (shared arena continuation): unchanged UBO re-emits into new submission without rebuild or g_psnap_gen bump.
+    // Submission 2 (shared arena continuation): unchanged UBO re-emits into new submission without rebuild or g_htab_snap_gen bump.
     memset(result.contents, 0, 16);
     state_reset(); memset(&R, 0, sizeof R); mtl_sub_begin(); S.ubo[5][0] = (p_bind_buf){.addr = (uint64_t)ubo, .size = 16};
     ce = dispatch_enc(); enc_c_pso(ce, pso);
     CHECK(encode_args((id<MTLCommandEncoder>)ce, cs, 5, 0), "cross-sub 2 handle tables encoded");
     enc_c_args(ce, result.gpuAddress, 1); enc_c_dispatch(ce, MTLSizeMake(1, 1, 1), MTLSizeMake(1, 1, 1));
     CHECK(g_htab_last && g_htab_last->epoch == g_arena_epoch && g_htab_last->gpu != sub1_gpu, "cross-sub 2 re-emits into the current submission arena");
-    CHECK(g_stat_htab_builds == builds1 && g_psnap_gen == pgen1, "unchanged table across submissions skips rebuild and keeps g_psnap_gen");
+    CHECK(g_stat_htab_builds == builds1 && g_htab_snap_gen == pgen1, "unchanged table across submissions skips rebuild and keeps g_htab_snap_gen");
     CHECK(mtl_wait(mtl_sub_commit(), 5000000000ull) && !mtl_last_commit_error(), "cross-sub 2 completed");
     CHECK(p[0] == 1 && p[1] == 0 && p[2] == 0 && p[3] == 1, "cross-sub 2 reads red texture from re-emitted slice");
 
@@ -135,18 +135,18 @@ static void cross_sub_case(NvShader *cs, id<MTLComputePipelineState> pso, const 
     CHECK(encode_args((id<MTLCommandEncoder>)ce, cs, 5, 0), "cross-sub 3 handle tables encoded after arena reclamation");
     enc_c_args(ce, result.gpuAddress, 1); enc_c_dispatch(ce, MTLSizeMake(1, 1, 1), MTLSizeMake(1, 1, 1));
     CHECK(g_htab_last && g_htab_last->epoch == g_arena_epoch && g_htab_last->gpu >= clobber.gpu + 4096, "re-emitted table lands past overwritten recycled arena region");
-    CHECK(g_stat_htab_builds == builds1 && g_psnap_gen == pgen1, "reclaimed-arena re-emit still skips rebuild and keeps g_psnap_gen");
+    CHECK(g_stat_htab_builds == builds1 && g_htab_snap_gen == pgen1, "reclaimed-arena re-emit still skips rebuild and keeps g_htab_snap_gen");
     CHECK(mtl_wait(mtl_sub_commit(), 5000000000ull) && !mtl_last_commit_error(), "cross-sub 3 completed");
     CHECK(p[0] == 1 && p[1] == 0 && p[2] == 0 && p[3] == 1, "cross-sub 3 reads red texture after reclaimed arena clobber");
 
-    // Submission 4 (unrelated registration bumps g_reg_gen): resolved elements match, so re-emit without rebuild or g_psnap_gen bump.
+    // Submission 4 (unrelated registration bumps g_reg_gen): resolved elements match, so re-emit without rebuild or g_htab_snap_gen bump.
     mtl_reg_tex(9, unrelated_tex, NULL);
     memset(result.contents, 0, 16);
     state_reset(); memset(&R, 0, sizeof R); mtl_sub_begin(); S.ubo[5][0] = (p_bind_buf){.addr = (uint64_t)ubo, .size = 16};
     ce = dispatch_enc(); enc_c_pso(ce, pso);
     CHECK(encode_args((id<MTLCommandEncoder>)ce, cs, 5, 0), "cross-sub 4 handle tables encoded after unrelated registration");
     enc_c_args(ce, result.gpuAddress, 1); enc_c_dispatch(ce, MTLSizeMake(1, 1, 1), MTLSizeMake(1, 1, 1));
-    CHECK(g_stat_htab_builds == builds1 && g_psnap_gen == pgen1, "unrelated registration with unchanged table elements skips rebuild and keeps g_psnap_gen");
+    CHECK(g_stat_htab_builds == builds1 && g_htab_snap_gen == pgen1, "unrelated registration with unchanged table elements skips rebuild and keeps g_htab_snap_gen");
     CHECK(mtl_wait(mtl_sub_commit(), 5000000000ull) && !mtl_last_commit_error(), "cross-sub 4 completed");
     CHECK(p[0] == 1 && p[1] == 0 && p[2] == 0 && p[3] == 1, "cross-sub 4 reads red texture after unrelated registration");
     mtl_reg_tex(9, NULL, NULL);

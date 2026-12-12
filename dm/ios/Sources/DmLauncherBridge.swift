@@ -133,6 +133,63 @@ enum DmLauncherBridge {
         #endif
     }
 
+    /// The game's GameUserSettings.ini in its save folder, when the host has told us where that
+    /// folder is (DM_SAVE, the account's slot applied); nil in the standalone launcher.
+    static func devGameUserSettingsURL() -> URL? {
+        #if DM_IOS_HOST && canImport(UIKit)
+        guard let saveEnv = getenv("DM_SAVE") else { return nil }
+        let slot = effectiveAccountSlot()
+        var saveBuf = [CChar](repeating: 0, count: 1024)
+        guard c_account_save_dir(&saveBuf, saveBuf.count, saveEnv, Int32(slot)) == 0 else { return nil }
+        let dir = String(cString: saveBuf)
+        guard !dir.isEmpty else { return nil }
+        return URL(fileURLWithPath: dir).appendingPathComponent("GameUserSettings.ini")
+        #else
+        guard let save = getenv("DM_SAVE").map({ String(cString: $0) }), !save.isEmpty else { return nil }
+        return URL(fileURLWithPath: save).appendingPathComponent("GameUserSettings.ini")
+        #endif
+    }
+
+    /// Dev tab writes: replace each key's value in the game's GameUserSettings.ini text (the
+    /// `sg.` digits and the PhoenixGameSettings toggles). The Switch save carries a 4-byte
+    /// little-endian length header ahead of the text; it is recomputed when present, and a file
+    /// without the expected header is edited as plain text. Keys not found are left alone.
+    static func applyingDevSettings(_ replacements: [(String, String)], to text: String) -> String {
+        var text = text
+        for (key, value) in replacements {
+            let needle = key + "="
+            guard let keyRange = text.range(of: needle) else { continue }
+            let end = text[keyRange.upperBound...].firstIndex(where: { $0 == "," || $0 == "\n" || $0 == "\r" || $0 == ")" }) ?? text.endIndex
+            if end == keyRange.upperBound { continue }
+            text.replaceSubrange(keyRange.upperBound..<end, with: value)
+        }
+        return text
+    }
+
+    static func applyDevGameSettings(_ replacements: [(String, String)]) {
+        guard let url = devGameUserSettingsURL(),
+              let data = try? Data(contentsOf: url),
+              data.count > 4 else { return }
+        let header = data.prefix(4).withUnsafeBytes { $0.loadUnaligned(as: UInt32.self) }
+        let hasHeader = Int(header) == data.count - 4
+        let body = hasHeader ? Data(data.dropFirst(4)) : data
+        guard var text = String(data: body, encoding: .utf8) else { return }
+        text = applyingDevSettings(replacements, to: text)
+        var out = Data()
+        if hasHeader {
+            var length = UInt32(text.utf8.count)
+            out.append(Data(bytes: &length, count: MemoryLayout<UInt32>.size))
+        }
+        out.append(Data(text.utf8))
+        try? out.write(to: url, options: .atomic)
+    }
+
+    /// One line to the host log: the iOS app redirects stderr to Documents/log.txt (main.m),
+    /// so this is where the Dev tab's chosen settings land alongside the host's override lines.
+    static func logLine(_ line: String) {
+        fputs(line + "\n", stderr)
+    }
+
     static func compareCloudSave(folder: String, defaults: UserDefaults = .standard) -> DmSaveSyncReport? {
         #if DM_IOS_HOST && canImport(UIKit)
         guard !folder.isEmpty, folder != "0" else { return nil }

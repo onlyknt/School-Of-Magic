@@ -21,6 +21,7 @@
 #include <sys/mman.h>
 #include <time.h>
 #include <mach/mach.h>
+#include <sys/sysctl.h>
 #include <pthread/qos.h>
 #include <dlfcn.h>
 #include <stdatomic.h>
@@ -110,6 +111,7 @@ typedef struct thr {
     mach_port_t mport;         // Host thread port (to get CPU time)
     _Atomic int qos_pending;   // SetThreadPriority from another thread changed prio: the thread applies the new class at its next SVC (only a thread can set its own QoS)
     _Atomic uint32_t qos;
+    uint32_t qos_override;     // Wave 13B: name-based QoS pin under DM_QOS_MAP=1 (0 = priority-driven; set at thread start under G, read by qos_apply under G)
     // Pausing (SetThreadActivity, used by IL2CPP's garbage collector to stop the world): pause_req = requested, paused = stopped for the current request;
     // act_busy / act_waiters serialize SetThreadActivity and GetThreadContext3 on this thread (Horizon's KThread::m_activity_pause_lock) while a pause wait releases G;
     // when stopped inside an SVC the context comes from the gate frame svc_regs (registered on SVC entry),
@@ -658,8 +660,22 @@ static qos_class_t prio_qos(int prio) {
     if (!g_qos_map) return QOS_CLASS_USER_INTERACTIVE;
     return prio <= g_qos_e1 ? QOS_CLASS_USER_INTERACTIVE : prio <= g_qos_e2 ? QOS_CLASS_USER_INITIATED : QOS_CLASS_UTILITY;
 }
+static qos_class_t prio_qos_for(const thr_t *t) {
+    if (!g_qos_map) return QOS_CLASS_USER_INTERACTIVE;
+    if (t->qos_override) return (qos_class_t)t->qos_override;
+    return prio_qos(atomic_load_explicit(&t->prio, memory_order_relaxed));
+}
+// Wave 13B: under DM_QOS_MAP=1 (off in the current env: DM_QOS_MAP=0), pin known guest threads by
+// name so background audio/streaming workers do not compete with RHIThread on 2 P-cores.
+static uint32_t qos_name_override(const char *nm) {
+    if (!g_qos_map || !nm || !nm[0] || nm[0] == '?') return 0;
+    if (!strncmp(nm, "AK::", 4)) return QOS_CLASS_USER_INITIATED;
+    if (!strcmp(nm, "FAsyncLoadingThread")) return QOS_CLASS_UTILITY;
+    if (!strcmp(nm, "RHIThread")) return QOS_CLASS_USER_INTERACTIVE;
+    return 0;
+}
 static void qos_apply(thr_t *t) {   // on the thread itself, holding G (prio and qos are shared with scheduler readers)
-    qos_class_t q = prio_qos(atomic_load_explicit(&t->prio, memory_order_relaxed));
+    qos_class_t q = prio_qos_for(t);
     if ((uint32_t)q != atomic_load_explicit(&t->qos, memory_order_relaxed) && !pthread_set_qos_class_self_np(q, 0)) {
         atomic_store_explicit(&t->qos, (uint32_t)q, memory_order_release);
         unsigned hi = t->handle - 0x1000;
@@ -703,7 +719,12 @@ static void *thread_main(void *p) {
     g_lock(); while (!t->started && !t->closed) g_cond_wait(&t->cv, NULL);
     int run = t->started; if (run) t->entered = 1; g_unlock();
     if (!run) thread_exit(t);   // never reaches guest code; StartThread before the close still runs it
-    { char nb[48], hn[64]; snprintf(hn, sizeof hn, "%#x %s", t->handle, thr_name(t, nb, sizeof nb)); pthread_setname_np(hn); }   // the guest's name (set before StartThread) for sample / Instruments
+    {
+        char nb[48], hn[64]; const char *tn = thr_name(t, nb, sizeof nb);
+        snprintf(hn, sizeof hn, "%#x %s", t->handle, tn); pthread_setname_np(hn);   // the guest's name (set before StartThread) for sample / Instruments
+        uint32_t ov = qos_name_override(tn);   // Wave 13B: name pin (0 unless DM_QOS_MAP=1)
+        if (ov) { g_lock(); t->qos_override = ov; qos_apply(t); g_unlock(); }
+    }
     dm_thread_enter(t->entry, t->arg, t->stack_top);   // Does not return: the guest must exit through ExitThread
     die("guest thread entry returned");
 }
@@ -1162,8 +1183,40 @@ static int svc_thread_impl(int num, uint64_t *regs, thr_t *me);
 #endif
 #define SPIN_THERMAL_BO_START_NS 250000ull
 #define SPIN_THERMAL_POLL_NS     100000ull
+#if TARGET_OS_IPHONE
+#define SPIN_PASS_YIELD          64u
+#define SPIN_PASS_SLEEP          256u
+#else
 #define SPIN_PASS_YIELD          256u
 #define SPIN_PASS_SLEEP          1024u
+#endif
+
+// Wave 13B: FEAT_WFxT bounded wait (WFET, 0xd5031000 | Rt) replaces a bare yield after 8 spin
+// passes on ARMv9.2+ silicon (A18 Pro): sleeps the core ~2 us without a syscall or a wake storm.
+// Probed once (sysctl hw.optional.arm.FEAT_WFxT + cntfrq_el0); absent readers keep __builtin_arm_yield.
+#if defined(__arm64__) || defined(__aarch64__)
+static int g_wfxt_ok = -1;
+static uint64_t g_cntfrq_per_us;
+static void wfxt_init(void) {
+    int v = 0; size_t sz = sizeof v;
+    if (!sysctlbyname("hw.optional.arm.FEAT_WFxT", &v, &sz, NULL, 0) && v) {
+        uint64_t frq = 0;
+        __asm__ volatile("mrs %0, cntfrq_el0" : "=r"(frq));
+        g_cntfrq_per_us = frq / 1000000ull;
+        g_wfxt_ok = g_cntfrq_per_us > 0 ? 1 : 0;
+    } else g_wfxt_ok = 0;
+}
+static inline void arm_spin_pause(uint32_t passes) {
+    if (__builtin_expect(g_wfxt_ok < 0, 0)) wfxt_init();
+    if (__builtin_expect(g_wfxt_ok > 0 && passes >= 8u, 1)) {
+        uint64_t cur; __asm__ volatile("mrs %0, cntvct_el0" : "=r"(cur));
+        register uint64_t x0 __asm__("x0") = cur + g_cntfrq_per_us * 2ull;   // 2 us bounded WFET deadline
+        __asm__ volatile(".long 0xd5031000" :: "r"(x0) : "memory");
+        return;
+    }
+    __builtin_arm_yield();
+}
+#endif
 
 #ifndef dm_thermal_now
 __attribute__((weak)) int dm_thermal_now(void) { return -1; }
@@ -1218,6 +1271,9 @@ static void yield_spin_init(void) {
     g_spin_poll_custom = (p && *p) != 0;
     g_spin_poll_ns = g_spin_poll_custom ? strtoull(p, 0, 10) * 1000ull : SPIN_POLL_DEFAULT_NS;
     g_spin_on = !(e && *e && atoi(e) == 0);
+#if defined(__arm64__) || defined(__aarch64__)
+    wfxt_init();
+#endif
     atomic_store_explicit(&g_thr_therm_init, 0, memory_order_relaxed);
     if (!g_spin_on) LOG("DM_SPIN=0: spin waits do not yield or sleep");
     else if (g_spin_poll_custom) LOG("DM_SPIN_POLL: spin waits poll for %llu µs, then yield", (unsigned long long)(g_spin_poll_ns / 1000));
@@ -1242,7 +1298,13 @@ static uint64_t yield_backoff_ns(uint64_t run_ns, int clock) {
 static uint64_t yield_backoff_ns_at(uint64_t run_ns, int clock, uint64_t now) {
     if (!g_bo_cap || (!clock && run_ns < eff_bo_start(now))) return 0;
     uint64_t s = run_ns / 8; if (s < 10000) s = 10000;
-    return s < (uint64_t)g_bo_cap ? s : (uint64_t)g_bo_cap;
+    uint64_t cap = (uint64_t)g_bo_cap;
+#if TARGET_OS_IPHONE
+    // Wave 13B: long non-clock waits (>4 ms) otherwise wake every 250 us for their whole stall;
+    // widen the ceiling to 1 ms when warm, unless the cap was pinned or this is a clock wait.
+    if (!clock && !g_bo_custom && run_ns >= 4000000ull && thr_thermal_state(now) >= 1 && cap < 1000000ull) cap = 1000000ull;
+#endif
+    return s < cap ? s : cap;
 }
 static void sleep_precise(uint64_t dl);
 // One back-off sleep of bo ns, counted for the power line
@@ -1375,7 +1437,7 @@ void dm_spin_wait(uint64_t gate, uint64_t site) {
         }
     }
 #if defined(__arm64__) || defined(__aarch64__)
-    __builtin_arm_yield();
+    arm_spin_pause(me->srun_passes);
 #endif
     me->spin_ret = now;
 }

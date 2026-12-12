@@ -56,7 +56,7 @@ static int gpu_read(id<MTLBuffer> tab, int want, int i, unsigned layer, float ou
     uint32_t a[2] = {(uint32_t)i, layer};
     id<MTLCommandBuffer> cb = q_cb(); id<MTLComputeCommandEncoder> en = [cb computeCommandEncoder];
     [en setComputePipelineState:ps[k]]; [en setBuffer:tab offset:0 atIndex:0]; [en setBytes:a length:8 atIndex:1]; [en setBuffer:o offset:0 atIndex:2];
-    if (i > 0 && i < g_ntreg) { void *vs[5] = {g_treg[i].palt[0], g_treg[i].palt[1], g_treg[i].palt[2], g_treg[i].palt[3], g_treg[i].view}; for (int j = 0; j < 5; j++) if (vs[j]) [en useResource:(__bridge id<MTLTexture>)vs[j] usage:MTLResourceUsageRead]; }
+    if (i > 0 && i < g_ntreg) { void *vs[5] = {g_treg[i].palt[0], g_treg[i].palt[1], g_treg[i].palt[2], g_treg[i].palt[3], g_treg_hot[i].view}; for (int j = 0; j < 5; j++) if (vs[j]) [en useResource:(__bridge id<MTLTexture>)vs[j] usage:MTLResourceUsageRead]; }
     [en dispatchThreads:MTLSizeMake(1, 1, 1) threadsPerThreadgroup:MTLSizeMake(1, 1, 1)]; [en endEncoding]; [cb commit]; [cb waitUntilCompleted];
     memcpy(out, o.contents, 16);
     return cb.status == MTLCommandBufferStatusCompleted;
@@ -148,14 +148,14 @@ int main(void) { @autoreleasepool {
     // Reads: 10 as 2D and as a 2D array; 11 as 2D only; 12 (2D array) as 2D; 13 (3D), 14 (cube), 15 (6 layers), 16 (cube array), 17 (16x8 x6), 18 (2D) as cubes; 14 and 16 as 2D arrays; 14 as 2D; 16 as a cube array
     read_mark(10, D2); read_mark(10, A); read_mark(11, D2); read_mark(12, D2); read_mark(13, C); read_mark(14, C); read_mark(14, A); read_mark(14, D2); read_mark(16, C); read_mark(15, C); read_mark(16, A); read_mark(16, CA); read_mark(17, C); read_mark(18, C);
     id<MTLBuffer> d2 = table(D2);   // the read IDs' textures are made (pool_seen_scan)
-    CHECK(g_treg[10].view && entry(d2, 10) == g_treg[10].view_rid, "the 2D table holds the 2D texture itself");
+    CHECK(g_treg_hot[10].view && entry(d2, 10) == g_treg_hot[10].view_rid, "the 2D table holds the 2D texture itself");
     CHECK(palt(12, D2) && palt(12, D2).textureType == MTLTextureType2D && entry(d2, 12) == prid(12, D2) && reads(d2, D2, 12, 0, 0x40), "a 2D array read as 2D: its layer 0");
 
     id<MTLBuffer> a = table(A);
     CHECK(palt(10, A) && palt(10, A).textureType == MTLTextureType2DArray && palt(10, A).arrayLength == 1 && entry(a, 10) == prid(10, A), "a 2D texture read as a 2D array: a one-layer view, not the dummy");
     CHECK(reads(a, A, 10, 0, 0x20), "a shader reads its texel through the 2D-array handle");
     CHECK(entry(a, 11) == dummy(a) && !palt(11, A), "a 2D texture read only as 2D: no view in the 2D-array table");
-    CHECK(entry(a, 12) == g_treg[12].view_rid, "a 2D array is the 2D-array table's own type");
+    CHECK(entry(a, 12) == g_treg_hot[12].view_rid, "a 2D array is the 2D-array table's own type");
     CHECK(entry(a, 14) != dummy(a) && reads(a, A, 14, 3, 0x60 + 24), "a cube read as a 2D array: its faces as layers (face 3)");
     CHECK(entry(a, 16) != dummy(a) && reads(a, A, 16, 7, 0x80 + 56), "a cube array read as a 2D array: its faces as layers (layer 7)");
 

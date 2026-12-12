@@ -1,10 +1,10 @@
 // Host NVN pool-table and residency lifetime guarantees (Refs #1810):
-// 1. pool_seen_scan updates live texture pool tables via copy-on-write (pool_snap_set), never mutating a buffer an in-flight submission may read, and bumps g_psnap_gen.
+// 1. pool_seen_scan updates live texture pool tables via copy-on-write (pool_snap_set), never mutating a buffer an in-flight submission may read, and bumps g_pool_snap_gen.
 // 2. pool_walk past POOL_SUB_MS never returns a dirty table from an earlier submission whose retired textures may already have left the residency set, while still letting a table
 //    validated in the current submission (or an unchanged table) stand.
 // 3. res_check flags a placed texture removed from g_res_objects even when its MTLHeapTypePlacement heap remains resident, without false-positiving on MTLHeapTypeAutomatic stand-in heaps.
 // 4. nvnMemoryPoolFinalize clears pool->magic and evicts finalized-texture ghost entries (registered alias-evicted textures and standalone NvPkg ghosts) under g_rmu -> g_smu.
-// 5. htab_gpu rejects g_treg[tid].gone even if g_treg[tid].view is non-NULL.
+// 5. htab_gpu rejects g_treg[tid].gone even if g_treg_hot[tid].view is non-NULL.
 // 6. DM_RES_CHECK=1 (treg_res_check -> pool_snap_res_check) validates live current-generation pool tables and r->gone views without false-positiving on outdated mid-submission tables.
 #define nvn_game_fps nvn_game_fps_mtl_default
 #include "../nvn/nvn_mtl.m"
@@ -116,13 +116,13 @@ int main(void) { @autoreleasepool {
     CHECK(entry(b0, 10) != dummy(b0) && entry(b0, 11) == dummy(b0), "b0 holds t10 and dummy for unread t11");
 
     read_mark(11);
-    uint64_t pgen0 = g_psnap_gen;
+    uint64_t pgen0 = g_pool_snap_gen;
     mtl_sub_begin();
     os_unfair_lock_lock(&g_rmu); pool_seen_scan(); os_unfair_lock_unlock(&g_rmu);
     id<MTLBuffer> b1 = snap2d()->buf;
-    CHECK(b1 != b0 && g_psnap_gen > pgen0, "pool_seen_scan forks the live table buffer and bumps g_psnap_gen");
+    CHECK(b1 != b0 && g_pool_snap_gen > pgen0, "pool_seen_scan forks the live table buffer and bumps g_pool_snap_gen");
     CHECK(entry(b0, 11) == dummy(b0), "in-flight buffer b0 is not mutated in place");
-    CHECK(g_treg[11].view && entry(b1, 11) == g_treg[11].view_rid && entry(b1, 11) != dummy(b1), "forked buffer b1 names the newly materialized t11");
+    CHECK(g_treg_hot[11].view && entry(b1, 11) == g_treg_hot[11].view_rid && entry(b1, 11) != dummy(b1), "forked buffer b1 names the newly materialized t11");
     CHECK(mtl_wait(mtl_sub_commit(), 5000000000ull) && !mtl_last_commit_error(), "copy-on-write submission completed");
     float px0[4] = {-1}, px1[4] = {-1};
     CHECK(gpu_sample_2d(b0, 11, px0) && approx(px0[0], 0), "GPU sampling old table b0[11] still reads dummy cleanly");
@@ -252,13 +252,13 @@ int main(void) { @autoreleasepool {
     h_nvnTextureFinalize(&t30b);
     h_nvnMemoryPoolFinalize((NVNmemoryPool *)&pd_pool);
     CHECK(pd_pool.magic == 0, "nvnMemoryPoolFinalize clears pool magic");
-    CHECK(g_treg[30].gone && !g_treg[30].view, "pool D finalize marks registered slot 30 gone and drops its view");
+    CHECK(g_treg[30].gone && !g_treg_hot[30].view, "pool D finalize marks registered slot 30 gone and drops its view");
     CHECK(!tex_get(s30), "pool D finalize evicts alias-evicted registered ghost s30");
     CHECK(!tex_get(s31), "pool D finalize evicts standalone NvPkg ghost s31");
     { char why[256] = {0}; pthread_mutex_lock(&g_smu); int ok = own_check_locked(why, sizeof why); pthread_mutex_unlock(&g_smu);
       CHECK(ok, why[0] ? why : "own_check_locked holds after pool D finalize"); }
 
-    // 5. htab_gpu rejects g_treg[tid].gone even when g_treg[tid].view is non-NULL
+    // 5. htab_gpu rejects g_treg[tid].gone even when g_treg_hot[tid].view is non-NULL
     memset(ma + 131072, 0, 16);
     *(uint32_t *)(ma + 131072) = 10u;
     S.ubo[0][0] = (p_bind_buf){.addr = (uint64_t)(uintptr_t)(ma + 131072), .size = 16};
@@ -267,7 +267,7 @@ int main(void) { @autoreleasepool {
     __unsafe_unretained id<MTLBuffer> htb = nil;
     os_unfair_lock_lock(&g_rmu);
     uint64_t hgpu0 = htab_gpu(0, &hrb, &htb);
-    CHECK(hgpu0 && g_htab_last && g_htab_last->n == 1 && g_htab_last->elems[0] == g_treg[10].view_rid && g_htab_last->elems[0] != g_htab_last->elems[1], "htab_gpu resolves live slot 10 to its view_rid");
+    CHECK(hgpu0 && g_htab_last && g_htab_last->n == 1 && g_htab_last->elems[0] == g_treg_hot[10].view_rid && g_htab_last->elems[0] != g_htab_last->elems[1], "htab_gpu resolves live slot 10 to its view_rid");
     g_treg[10].gone = 1; reg_bump(10, 0);
     uint64_t hgpu1 = htab_gpu(0, &hrb, &htb);
     CHECK(hgpu1 && g_htab_last && g_htab_last->n == 1 && g_htab_last->elems[0] == g_htab_last->elems[1], "htab_gpu substitutes dummy when g_treg[10].gone is set despite non-NULL view");

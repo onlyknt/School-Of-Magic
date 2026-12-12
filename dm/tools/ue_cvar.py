@@ -16,6 +16,12 @@ NAMES = (
     't.MaxFPS', 'rhi.SyncInterval', 'nvn.SyncInterval', 'r.Streaming.PoolSize', 'Project.FrameRateLimit',
     'r.ViewDistanceScale', 'foliage.DensityScale', 'foliage.LODDistanceScale',
     'r.StaticMeshLODDistanceScale', 'r.ShadowQuality', 'r.Shadow.DistanceScale',
+    # the launcher Dev tab's per-group headline variables (hle_uecvar.c), including the
+    # population manager's: Hogwarts Legacy registers each of these once (verified in its main)
+    'pm.PopulationDensityScale', 'SplineTraffic.MaxStationWalkers', 'SplineTraffic.MaxStationDistance',
+    'SeatFiller.PerTickerT3Scale', 'SeatFiller.PerTickerT4Scale',
+    'r.PostProcessAAQuality', 'r.BloomQuality', 'r.EmitterSpawnRateScale',
+    'r.MaterialQualityLevel', 'r.AvaVolumetricClouds.Quality', 'r.Shadow.MaxResolution',
 )
 RET = 0xD65F03C0
 

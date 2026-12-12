@@ -48,8 +48,8 @@ int main(void) { @autoreleasepool {
         }
         batch(i, i == BATCHES - 2 ? burst : i == BATCHES - 1 ? oversized : normal,
               i == BATCHES - 2 ? 4 : i == BATCHES - 1 ? 1 : 3, input, output);
-        if (i == 3) CHECK("slot reuse waited for its pending upload", gate.signaledValue == 1);
-        if (i == 5) warmed = g_up_blocks_new;
+        if (i == UP_SLOTS) CHECK("slot reuse waited for its pending upload", gate.signaledValue == 1);
+        if (i == 2 * UP_SLOTS - 1) warmed = g_up_blocks_new;   // after every slot's second visit (its block has grown to demand by then)
         if (i == BATCHES - 3) CHECK("warm batches avoid new staging allocations", up_reuse() ? g_up_blocks_new == warmed : g_up_blocks_new > warmed);
         // Drain periodically even in the baseline: its temporary allocations
         // are retired by submission fences, not just upload slot completion.
@@ -68,13 +68,13 @@ int main(void) { @autoreleasepool {
         }
     }
     size_t retained = 0;
-    for (unsigned i = 0; i < 3; i++) {
+    for (unsigned i = 0; i < UP_SLOTS; i++) {
         CHECK("primary block stays bounded", g_up_slot_blk[i].length <= UP_BLOCK_SIZE);
         CHECK("overflow block stays bounded", g_up_slot_over[i].length <= UP_BLOCK_SIZE);
         CHECK("slot is no longer in flight", !atomic_load(&g_up_alloc_busy[i]));
         retained += g_up_slot_blk[i].length + g_up_slot_over[i].length;
     }
-    CHECK("retained memory stays within 192 MiB", retained <= 6u * UP_BLOCK_SIZE);
+    CHECK("retained memory stays bounded per slot", retained <= 2u * UP_SLOTS * UP_BLOCK_SIZE);
     CHECK("oversized upload did not become persistent", g_up_block == nil);
     printf("t_upload_slots: %d checks, %d failed; staging allocations %llu, retained %zu MiB\n", checks, failed, (unsigned long long)g_up_blocks_new, retained >> 20);
     return failed != 0;

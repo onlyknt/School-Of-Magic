@@ -169,7 +169,7 @@ int main(void) { @autoreleasepool {
         CHECK(ghost_n() == N, "and only they: the earlier entries went as they idled");
         step("ghost working set");
         idle(); uint32_t n0 = ghost_n(); int notes = g_changed_n; own_ghost_trim();
-        CHECK(n0 - ghost_n() == GHOST_TRIM && g_changed_n - notes == GHOST_TRIM, "once idle, a commit evicts GHOST_TRIM of them and notes as many, no more");
+        CHECK(n0 - ghost_n() == (n0 > 1536 ? 2 * GHOST_TRIM : GHOST_TRIM) && g_changed_n - notes == (n0 - ghost_n()), "once idle, a commit evicts GHOST_TRIM of them (doubled past 1536 ghosts, Wave 9) and notes as many, no more");
         trim_all();
         CHECK(ghost_n() == NGHOST && ghost(BASE + N - 1) && !ghost(BASE), "commits take the table back to NGHOST, least recently used first");
         step("ghost working set idle");

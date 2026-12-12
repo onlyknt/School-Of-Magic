@@ -2,7 +2,7 @@
 // 1. 3D image pool indexed by a handle loaded from a storage buffer (The Duskbloods' GXFogVolume_*), with an unrelated 2D IMAGE texture in the same pool (must map to the write sink, no [RED]).
 // 2. Dynamic c2-picked 2D image pool without tex_dyn_slots, including a RegisterTexture-only texture bound via BindImages (img_pool_note_bound + image_prepare_shader upgrade).
 // 3. Unaligned 1D buffer image pool (Persona 3 Reload's cp_ib_cb0_40000000_) using dm_buffer_write / dm_buffer_read / dm_buffer_width with p->bias and the negative-coordinate guard.
-// 4. g_psnap_gen invalidation when img_pool_gpu rebuilds after a new registration.
+// 4. g_pool_snap_gen invalidation when img_pool_gpu rebuilds after a new registration.
 // 5. GPU-selected NVN2 texture descriptors without IMAGE, and typed atomic image pool entries and sink.
 #define nvn_game_fps nvn_game_fps_mtl_default
 #include "../nvn/nvn_mtl.m"
@@ -300,15 +300,15 @@ int main(void) { @autoreleasepool {
     CHECK(buf_ok, "unaligned buffer img_pool dm_buffer_write wrote every element at offset +4");
     CHECK(rd_ok, "unaligned buffer img_pool dm_buffer_read read back every element at offset +4");
 
-    // 4. g_psnap_gen increments when img_pool_gpu rebuilds after a new registration
-    uint64_t pgen_before = g_psnap_gen;
+    // 4. g_pool_snap_gen increments when img_pool_gpu rebuilds after a new registration
+    uint64_t pgen_before = g_pool_snap_gen;
     P(nvnTexturePoolRegisterImage)(&textures, 330, &tex3d, NULL);
     os_unfair_lock_lock(&g_rmu);
     nvn_rbind rb_probe = {.kind = NVN_RB_IMGP, .rw = 1, .dtt = MTLTextureType3D, .dpf = NVN_DPF_UINT};
     __unsafe_unretained id<MTLBuffer> pb_out = nil;
     uint64_t gpu_after = img_pool_gpu(&rb_probe, 0, &pb_out);
     os_unfair_lock_unlock(&g_rmu);
-    CHECK(gpu_after != 0 && pb_out != nil && g_psnap_gen > pgen_before, "img_pool_gpu rebuild bumps g_psnap_gen for argument-block invalidation");
+    CHECK(gpu_after != 0 && pb_out != nil && g_pool_snap_gen > pgen_before, "img_pool_gpu rebuild bumps g_pool_snap_gen for argument-block invalidation");
 
     // A retired image view stays cached while the owner holds it, and refreshes into a separate argument buffer when forced to drop (e.g. storage takeover).
     uint64_t retired_serial = ((tex_t *)&tex2d_regimg)->serial;
@@ -320,18 +320,18 @@ int main(void) { @autoreleasepool {
     os_unfair_lock_lock(&g_rmu);
     img_pool_gpu(&refresh_bind, 0, &refresh_out);
     id<MTLBuffer> earlier = refresh_out;
-    require(earlier && g_treg[311].in_transient && g_treg[311].view, "the retired image resolves and is tracked for owner-driven retirement");
+    require(earlier && g_treg[311].in_transient && g_treg_hot[311].view, "the retired image resolves and is tracked for owner-driven retirement");
     const uint64_t *before = (const uint64_t *)((const uint8_t *)earlier.contents + DMSH_POOL_HEAD);
     const uint64_t stable_rid = before[310], retired_rid = before[311];
     const uint64_t old_reg = g_reg_gen, old_ser = g_ser_gen;
     os_unfair_lock_unlock(&g_rmu);
     require(mtl_wait(mtl_sub_commit(), 5000000000ull), "the image-pool submission completes");
-    require(g_treg[311].view != NULL, "the owner-held retired image view stays cached across a plain submission");
+    require(g_treg_hot[311].view != NULL, "the owner-held retired image view stays cached across a plain submission");
     // Simulate a storage takeover / forced drop of retired views at submission end.
     os_unfair_lock_lock(&g_rmu);
     treg_drop_transient_all(1);
     os_unfair_lock_unlock(&g_rmu);
-    require(!g_treg[311].view, "the retired image view is dropped on takeover");
+    require(!g_treg_hot[311].view, "the retired image view is dropped on takeover");
     mtl_sub_begin();
     os_unfair_lock_lock(&g_rmu);
     require(g_reg_gen == old_reg && g_ser_gen == old_ser, "only the retired-view generation changed before the refresh");
@@ -339,7 +339,7 @@ int main(void) { @autoreleasepool {
     require(refresh_out && refresh_out != earlier, "refresh writes a separate argument buffer");
     const uint64_t *after = (const uint64_t *)((const uint8_t *)refresh_out.contents + DMSH_POOL_HEAD);
     CHECK(after[310] == stable_rid, "refresh keeps the stable image's resource ID");
-    CHECK(g_treg[311].view && after[311] == g_treg[311].view_rid, "refresh resolves the retired image again");
+    CHECK(g_treg_hot[311].view && after[311] == g_treg_hot[311].view_rid, "refresh resolves the retired image again");
     CHECK(before[310] == stable_rid && before[311] == retired_rid, "refresh preserves the original table's contents");
     os_unfair_lock_unlock(&g_rmu);
     require(mtl_wait(mtl_sub_commit(), 5000000000ull), "the refreshed image-pool submission completes");

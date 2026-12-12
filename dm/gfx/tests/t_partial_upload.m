@@ -156,7 +156,7 @@ static void run(const char *name, int target, NVNformat format, unsigned w, unsi
     view_t rrr1 = {0}; rrr1.set_swizzle = 1; rrr1.swz[0] = rrr1.swz[1] = rrr1.swz[2] = MTLTextureSwizzleRed; rrr1.swz[3] = MTLTextureSwizzleOne;
     mtl_tex_init(&f->t); mtl_reg_tex(9, &f->t, &rrr1);   // a live object: its ID keeps its view from one submission to the next
     mtl_sub_begin(); id<MTLTexture> v1 = by_id(9); elsewhere(f, 0, mid); id<MTLTexture> v2 = by_id(9); finish();
-    CHECK(v1.parentTexture && g_treg[9].view && v2 == v1, "a texture ID keeps its view through the submission of a racing write");
+    CHECK(v1.parentTexture && g_treg_hot[9].view && v2 == v1, "a texture ID keeps its view through the submission of a racing write");
     expect_read(f, &n); r0 = g_pkg_reuploads;
     mtl_sub_begin(); id<MTLTexture> v3 = by_id(9); finish();
     CHECK(v3.parentTexture && v3.parentTexture != v1.parentTexture && g_pkg_reuploads == r0 + 1, "and takes a view of another texture in the next submission, with nothing else written since");

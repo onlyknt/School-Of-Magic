@@ -99,7 +99,7 @@ int main(void) { @autoreleasepool {
           "treg_levels descriptor fallback before view creation (%u %u %u %u)", treg_levels(101), treg_levels(102), treg_levels(103), treg_levels(999));
     id<MTLTexture> mt1 = tex_by_id(101), mtm = tex_by_id(102), mtv = tex_by_id(103);
     CHECK(mt1 && mtm && mtv, "textures created");
-    CHECK(g_treg[101].view_nl == 1 && g_treg[102].view_nl == 5 && g_treg[103].view_nl == 1, "view_nl cached on treg_t");
+    CHECK(g_treg_hot[101].view_nl == 1 && g_treg_hot[102].view_nl == 5 && g_treg_hot[103].view_nl == 1, "view_nl cached on treg_t");
     CHECK(treg_levels(101) == 1 && treg_levels(102) == 5 && treg_levels(103) == 1, "treg_levels uses cached view_nl");
     os_unfair_lock_unlock(&g_rmu);
 

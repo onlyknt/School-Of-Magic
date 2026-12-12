@@ -50,7 +50,7 @@ static void run(int format, uint64_t serial, uint32_t pool_flags, int c0, uint32
         mtl_sub_begin();
         os_unfair_lock_lock(&g_rmu);
         id<MTLTexture> init_img = (__bridge id<MTLTexture>)tex_fast(1);
-        int vp = g_treg[1].view_pkg;
+        int vp = g_treg_hot[1].view_pkg;
         os_unfair_lock_unlock(&g_rmu);
         CHECK("unfilled sparse-layout ASTC texture resolves via tex_fast with view_pkg", init_img != nil && vp);
         finish();

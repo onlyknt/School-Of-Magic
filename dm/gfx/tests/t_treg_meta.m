@@ -1,5 +1,5 @@
 // Cached texture view type and pixel format on treg_t (tex_fast_rid_meta):
-// tex_by_id_ref caches immutable view_tt and view_pf beside view_rid when rp->view is populated, and treg_drop_views /
+// tex_by_id_ref caches immutable view_tt and view_pf beside view_rid when g_treg_hot[rp - g_treg].view is populated, and treg_drop_views /
 // invalidation clears them. Checks base textures, format/target views, stencil-mode views (fb_depth_planes), buffer
 // textures, ID re-registration with a different type/format, and view drop + rebuild.
 #include "../nvn/nvn_mtl.m"
@@ -28,7 +28,7 @@ int main(void) { @autoreleasepool {
     uint64_t r1 = tex_fast_rid_meta(101, &tv, &tt, &pf);
     id<MTLTexture> o1 = (__bridge id<MTLTexture>)tv;
     CHECK("2D slow path resolves and caches type/format", o1 && r1 == o1.gpuResourceID._impl && tt == (uint8_t)o1.textureType && pf == (uint32_t)o1.pixelFormat);
-    CHECK("2D cached fields match RGBA8Unorm", tt == MTLTextureType2D && pf == MTLPixelFormatRGBA8Unorm && g_treg[101].view_tt == tt && g_treg[101].view_pf == pf);
+    CHECK("2D cached fields match RGBA8Unorm", tt == MTLTextureType2D && pf == MTLPixelFormatRGBA8Unorm && g_treg_hot[101].view_tt == tt && g_treg_hot[101].view_pf == pf);
 
     tv = NULL; tt = 0xff; pf = 0xffffffffu;
     uint64_t r2 = tex_fast_rid_meta(101, &tv, &tt, &pf);
@@ -66,8 +66,8 @@ int main(void) { @autoreleasepool {
     CHECK("fb_depth_planes reads cached depth format", fb_depth_planes(103, tds.serial) == FB_DS_DEPTH);
     CHECK("fb_depth_planes reads cached stencil format", fb_depth_planes(104, tds.serial) == FB_DS_STENCIL);
     os_unfair_lock_lock(&g_rmu);
-    CHECK("depth ID cached Depth32Float_Stencil8", g_treg[103].view_pf == MTLPixelFormatDepth32Float_Stencil8 && g_treg[103].view_tt == MTLTextureType2D);
-    CHECK("stencil ID cached X32_Stencil8", g_treg[104].view_pf == MTLPixelFormatX32_Stencil8 && g_treg[104].view_tt == MTLTextureType2D);
+    CHECK("depth ID cached Depth32Float_Stencil8", g_treg_hot[103].view_pf == MTLPixelFormatDepth32Float_Stencil8 && g_treg_hot[103].view_tt == MTLTextureType2D);
+    CHECK("stencil ID cached X32_Stencil8", g_treg_hot[104].view_pf == MTLPixelFormatX32_Stencil8 && g_treg_hot[104].view_tt == MTLTextureType2D);
     os_unfair_lock_unlock(&g_rmu);
 
     // 4. Re-register ID 101 with a different texture (2DArray R32Uint): cached fields clear and update
@@ -78,7 +78,7 @@ int main(void) { @autoreleasepool {
     mtl_reg_tex(101, &tu32, NULL);
 
     os_unfair_lock_lock(&g_rmu);
-    CHECK("re-registration clears old cached metadata", g_treg[101].view == NULL && g_treg[101].view_tt == 0 && g_treg[101].view_pf == 0);
+    CHECK("re-registration clears old cached metadata", g_treg_hot[101].view == NULL && g_treg_hot[101].view_tt == 0 && g_treg_hot[101].view_pf == 0);
     tv = NULL; tt = 0; pf = 0;
     uint64_t ru = tex_fast_rid_meta(101, &tv, &tt, &pf);
     id<MTLTexture> ou = (__bridge id<MTLTexture>)tv;
@@ -88,7 +88,7 @@ int main(void) { @autoreleasepool {
     // 5. Dropping views clears cached fields, and a subsequent lookup repopulates them
     os_unfair_lock_lock(&g_rmu);
     treg_drop_views(&g_treg[101]);
-    CHECK("treg_drop_views clears view_tt and view_pf", g_treg[101].view == NULL && g_treg[101].view_tt == 0 && g_treg[101].view_pf == 0);
+    CHECK("treg_drop_views clears view_tt and view_pf", g_treg_hot[101].view == NULL && g_treg_hot[101].view_tt == 0 && g_treg_hot[101].view_pf == 0);
     tv = NULL; tt = 0; pf = 0;
     uint64_t ru2 = tex_fast_rid_meta(101, &tv, &tt, &pf);
     CHECK("lookup after drop repopulates view_tt and view_pf", tv != NULL && ru2 != 0 && tt == MTLTextureType2DArray && pf == MTLPixelFormatR32Uint);
@@ -110,7 +110,7 @@ int main(void) { @autoreleasepool {
     uint64_t rb = tex_fast_rid_meta(105, &tv, &tt, &pf);
     id<MTLTexture> ob = (__bridge id<MTLTexture>)tv;
     if (view_pool_on()) {
-        CHECK("buffer texture caches TextureBuffer and RGBA32Float", g_treg[105].tvp_base_slot1 && rb != 0 && rb == g_treg[105].view_rid && tt == MTLTextureTypeTextureBuffer && pf == MTLPixelFormatRGBA32Float);
+        CHECK("buffer texture caches TextureBuffer and RGBA32Float", g_treg[105].tvp_base_slot1 && rb != 0 && rb == g_treg_hot[105].view_rid && tt == MTLTextureTypeTextureBuffer && pf == MTLPixelFormatRGBA32Float);
     } else {
         CHECK("buffer texture caches TextureBuffer and RGBA32Float", ob && rb == ob.gpuResourceID._impl && tt == MTLTextureTypeTextureBuffer && pf == MTLPixelFormatRGBA32Float);
     }
@@ -138,11 +138,11 @@ int main(void) { @autoreleasepool {
     uint64_t rs = tex_fast_rid_meta(107, &sv, NULL, NULL), rb2 = tex_fast_rid_meta(108, &bv, NULL, NULL);
     id<MTLTexture> so = (__bridge id<MTLTexture>)sv, bo = (__bridge id<MTLTexture>)bv;
     CHECK("family members resolve via tex_fast_rid_meta", rs != 0 && rb2 != 0 && so && bo);
-    CHECK("non-family texture caches NULL view_fam", g_treg[102].view_fam == NULL && g_treg[102].view_fam_wh == 0);
+    CHECK("non-family texture caches NULL view_fam", g_treg_hot[102].view_fam == NULL && g_treg_hot[102].view_fam_wh == 0);
     if (!fam_nocomp()) {
         NvImageHeap *fo = fam_owner(so, NULL);
-        CHECK("compressed family caches view_fam and packed geometry", fo != NULL && g_treg[107].view_fam == (__bridge void *)fo && g_treg[108].view_fam == (__bridge void *)fo
-              && g_treg[107].view_fam_wh == ((256ull << 32) | 128ull) && g_treg[108].view_fam_wh == ((512ull << 32) | 256ull));
+        CHECK("compressed family caches view_fam and packed geometry", fo != NULL && g_treg_hot[107].view_fam == (__bridge void *)fo && g_treg_hot[108].view_fam == (__bridge void *)fo
+              && g_treg_hot[107].view_fam_wh == ((256ull << 32) | 128ull) && g_treg_hot[108].view_fam_wh == ((512ull << 32) | 256ull));
         CHECK("neither size is valid before first write", !treg_fam_valid(107, so) && !treg_fam_valid(108, bo));
         fam_set_valid(fo, (256ull << 32) | 128ull);
         CHECK("treg_fam_valid tracks active small size", treg_fam_valid(107, so) && !treg_fam_valid(108, bo));
@@ -150,7 +150,7 @@ int main(void) { @autoreleasepool {
         CHECK("treg_fam_valid tracks active big size", !treg_fam_valid(107, so) && treg_fam_valid(108, bo));
     }
     treg_drop_views(&g_treg[107]);
-    CHECK("treg_drop_views clears view_fam and view_fam_wh", g_treg[107].view_fam == NULL && g_treg[107].view_fam_wh == 0);
+    CHECK("treg_drop_views clears view_fam and view_fam_wh", g_treg_hot[107].view_fam == NULL && g_treg_hot[107].view_fam_wh == 0);
     os_unfair_lock_unlock(&g_rmu);
     mtl_reg_tex_gone(107); mtl_reg_tex_gone(108);
     mtl_tex_release(&fs); mtl_tex_release(&fb);

@@ -83,7 +83,7 @@ def build(root):
 class Rules(unittest.TestCase):
     def test_linked_issues(self):
         pr = {'title': 'Fix the menu', 'closingIssuesReferences': {'nodes': [{'number': 1}]}, 'body': (
-            'Closes: #2. Part of #3. Refs https://github.com/onlyknt/SchoolOfMagic/issues/4. Related to #5, see #6 and issue #7.\n'
+            'Closes: #2. Part of #3. Refs https://github.com/seedds/nxnative/issues/4. Related to #5, see #6 and issue #7.\n'
             '<!-- Fixes #8 is the template\'s example -->\nStacked on #9. Fixes #10, which is an open PR. Fixes https://github.com/other/repo/issues/11.')}
         self.assertEqual(tr.linked_issues(pr, REPO, {10}), [1, 2, 3, 4, 5, 6, 7])
 
@@ -190,12 +190,12 @@ class Report(unittest.TestCase):
         self.assertIn('| Pull requests named by a commit on `main` | 2 |', md)
         self.assertIn('| Likely duplicates | 2 groups, 4 pull requests |', md)
         self.assertIn('| Pull requests that conflict with `main` | 4 |', md)
-        self.assertIn('body of [`%s`](https://github.com/onlyknt/SchoolOfMagic/commit/%s) (2026-10-29) | conflict |' % (self.sha['landed'][:8], self.sha['landed']), md)
+        self.assertIn('body of [`%s`](https://github.com/seedds/nxnative/commit/%s) (2026-10-29) | conflict |' % (self.sha['landed'][:8], self.sha['landed']), md)
         self.assertIn('| subject of [`%s`]' % self.sha['lint'][:8], md)
         self.assertIn('2026-10-22 [`%s`]' % self.sha['clash'][:8], md)
         self.assertIn('profile `01008F6008C5E000`, already in `main`', md)
         self.assertIn('4 more pull requests not shown.', md)
-        self.assertIn('| [#224](https://github.com/onlyknt/SchoolOfMagic/issues/224) |', md)
+        self.assertIn('| [#224](https://github.com/seedds/nxnative/issues/224) |', md)
         self.assertNotRegex(md.replace('@\u200b', ''), r'@\w')   # nobody is mentioned
 
     def test_main_load(self):
@@ -207,7 +207,7 @@ class Report(unittest.TestCase):
                 tr.main(['--load', str(saved), '--git', self.clone, '--limit', '0', '--repo', 'ignored/by-load'])
         md = out.getvalue()
         self.assertTrue(md.startswith('# Triage report\n'))
-        self.assertIn('[#734](https://github.com/onlyknt/SchoolOfMagic/pull/734)', md)
+        self.assertIn('[#734](https://github.com/seedds/nxnative/pull/734)', md)
         self.assertNotIn('not shown', md)
 
 

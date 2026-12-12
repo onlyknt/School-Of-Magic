@@ -148,14 +148,16 @@ int main(void) { @autoreleasepool {
     fill(tex_mtl(&col3), MTLClearColorMake(b[0], b[1], b[2], b[3]), 0); fill(tex_mtl(&dep3), MTLClearColorMake(0, 0, 0, 0), 1); fill(tex_mtl(&mot3), MTLClearColorMake(0, 0, 0, 0), 0);
     p_dlss c3 = c; c3.net = c.net = 2; c.reset = 1; c3.tex[DLSS_COLOR] = &col3; c3.tex[DLSS_DEPTH] = &dep3; c3.tex[DLSS_MOTION] = &mot3; c3.tex[DLSS_OUTPUT] = &out3; c3.iw = 960; c3.ih = 486; c3.ow = 1920; c3.oh = 972;
     // A new network evaluated at 1920x1080, then at 1920x972 (Fast Fusion's second size) in the same submission: the first scaler is kept beside the second, then finalizing the
-    // network drops both from the cache before commit. The encoding thread has made the evaluations' calls by then (rec_drain, as a game's frame of records hands them over in pieces),
-    // so only deferred release keeps the dropped scalers alive until the submission completes (NSZombieEnabled turns an early release into a crash every time)
+    // network releases its claim but keeps both cached (Wave 9 sharing: keyed by formats/sizes, the next network reaching a key reuses it). Scalers evicted or dropped still
+    // defer-release so the submission that encoded them completes (NSZombieEnabled turns an early release into a crash every time)
     mtl_sub_begin(); dlss_eval(&c);
-    const void *first = (__bridge void *)g_dlss[1].sc;   // its address only: a reference here would keep it alive
+    const void *first = NULL; for (int i = 0; i < DLSS_KEEP; i++) if (g_dlss[i].sc && g_dlss[i].key[7] == 1920 && g_dlss[i].key[8] == 1080) first = (__bridge void *)g_dlss[i].sc;   // address only: a reference here would keep it alive
     rec_drain(); dlss_eval(&c3);
-    CHECK(first && g_dlss[1].sc && (__bridge void *)g_dlss[1].sc == first && g_dlss[2].sc && (__bridge void *)g_dlss[2].sc != first, "new sizes keep the network's earlier scaler beside the new one");
+    const void *second = NULL; for (int i = 0; i < DLSS_KEEP; i++) if (g_dlss[i].sc && g_dlss[i].key[7] == 1920 && g_dlss[i].key[8] == 972) second = (__bridge void *)g_dlss[i].sc;
+    CHECK(first && second && second != first, "new sizes keep the network's earlier scaler beside the new one");
     rec_drain(); mtl_dlss_forget(2); dlss_retire_drain();
-    CHECK(!g_dlss[1].sc && !g_dlss[2].sc, "finalizing the network drops its scalers from the cache before commit");
+    int claimed = 0, keptn = 0; for (int i = 0; i < DLSS_KEEP; i++) { claimed += g_dlss[i].net == 2; keptn += g_dlss[i].sc && ((__bridge void *)g_dlss[i].sc == first || (__bridge void *)g_dlss[i].sc == second); }
+    CHECK(!claimed && keptn == 2, "finalizing the network releases its claim but keeps its scalers cached before commit");
     CHECK(mtl_wait(mtl_sub_commit(), 5000000000ull) && !mtl_last_commit_error(), "the submission that encoded the dropped scalers completes");
     CHECK(flat(tex_mtl(&out), a), "the first evaluation's output holds its own colour");
     CHECK(flat(tex_mtl(&out2), b), "the second evaluation through the same scaler holds its own");

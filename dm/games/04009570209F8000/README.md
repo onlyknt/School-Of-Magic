@@ -27,22 +27,38 @@ Switch 2 release (`04009570209F8000`, base `v0`), built with Unreal Engine 4.27.
 
 ## Opt-in rendering controls for profiling
 
-The host supports the following environment overrides. **All are unset by default**: leaving them absent (or setting `default`) preserves the game's settings, including its device profile. Values are read once at the first present; restart the app after editing `Documents/env.txt` on iOS, or use launch environment variables on Mac.
+**The launcher's Dev tab** (third tab) exposes the game's own settings — all twelve Phoenix scalability groups (View distance, Anti-aliasing, Shadow, Post process, Texture, Effects, Foliage, Shading, Volumetrics, Sky, Population, Ray tracing) plus the post-effect, ray-tracing and frame toggles from `GameUserSettings.ini` — at their stock defaults. The switch defaults are **Low/0** for every group (the `[Switch DeviceProfile]` in `Phoenix/Platforms/Switch/Config/SwitchDeviceProfiles.ini`, mirrored by the save's `[ScalabilityGroups]`); the stored `Rec*Quality=3` values are the unapplied PC recommendation. Each group steps Minimum/Low/Medium/High/Cinematic (Epic is not offered: on this profile it carries Cinematic's values), where **Minimum is half of Low's values** (density 1 → 0.5, population 0.4 → 0.2, 10 station walkers → 5): UE scalability has no digit below Low, so at Minimum the ini digit stays 0 and the halved values ride the host overrides below. The tab's Presets row offers **A18**, **Default**, **Med**, **High** and **Cine**: Default restores Low everywhere and unsets every export; Med/High/Cine set every group to that level, toggles untouched; **A18** applies the tuned iPhone 16 Pro Max profile (View distance/Population/Foliage/Shadow/Sky/Effects/Shading at Minimum, Texture/Anti-aliasing/Post process/Volumetrics/Ray tracing at Low, post effects off, ray tracing off, VSync + dynamic resolution on, frame rate capped) and **greys out every manual control below** until another preset is tapped (any manual edit makes the tab Custom again). Five of its CVars sit **between Minimum (0.5×) and Low (1.0×)** instead of inheriting the flat halving — `r.ShadowQuality=3`, `r.Shadow.DistanceScale=0.50`, `r.Shadow.MaxResolution=512`, `foliage.LODDistanceScale=0.55`, `r.ViewDistanceScale=0.65` — exported by the preset itself (`applyToEnvironment`); the draw/fillrate savers keep Minimum (`foliage.DensityScale=0.25`, `pm.PopulationDensityScale=0.2`, `r.EmitterSpawnRateScale=0.125`, `r.AvaVolumetricClouds.Quality=1`, `r.MaterialQualityLevel=0` via Shading Minimum). The same five values can be dialled in zero-rebuild through `Documents/env.txt` (env-file keys override launcher exports) for on-device A/B before baking. On Play the tab writes the `sg.` digits and toggles into the save's `GameUserSettings.ini`, exports the non-shader overrides at the chosen level, and logs `[dev] Dev tab settings: …`, the toggles, the active preset, plus `[dev] Switch defaults are Low/0 …` to `log.txt`.
+
+The host supports the following environment overrides (the Dev tab exports the ones marked †; the rest are for `Documents/env.txt` by hand). **All are unset by default**: leaving them absent (or setting `default`) preserves the game's settings, including its device profile. Values are read once at the first present; restart the app after editing `Documents/env.txt` on iOS, or use launch environment variables on Mac.
 
 | Switch | Unreal variable | Accepted values | Lower-work direction |
 |---|---|---|---|
-| `DM_UE_VIEW_DISTANCE_SCALE` | `r.ViewDistanceScale` | float `0–10` | smaller: nearer distance-culling for eligible objects |
-| `DM_UE_FOLIAGE_DENSITY_SCALE` | `foliage.DensityScale` | float `0–1` | smaller: fewer density-scalable foliage instances |
-| `DM_UE_FOLIAGE_LOD_DISTANCE_SCALE` | `foliage.LODDistanceScale` | float `0.01–10` | smaller: coarser foliage LODs sooner |
+| `DM_UE_VIEW_DISTANCE_SCALE` † | `r.ViewDistanceScale` | float `0–10` | smaller: nearer distance-culling for eligible objects |
+| `DM_UE_FOLIAGE_DENSITY_SCALE` † | `foliage.DensityScale` | float `0–1` | smaller: fewer density-scalable foliage instances |
+| `DM_UE_FOLIAGE_LOD_DISTANCE_SCALE` † | `foliage.LODDistanceScale` | float `0.01–10` | smaller: coarser foliage LODs sooner |
 | `DM_UE_STATIC_MESH_LOD_DISTANCE_SCALE` | `r.StaticMeshLODDistanceScale` | float `0.01–10` | larger: coarser static-mesh LODs sooner |
-| `DM_UE_SHADOW_QUALITY` | `r.ShadowQuality` | integer `0–5` | smaller: lower dynamic shadow quality; `0` requests off |
-| `DM_UE_SHADOW_DISTANCE_SCALE` | `r.Shadow.DistanceScale` | float `0–10` | smaller: shorter cascaded shadow distance |
+| `DM_UE_SHADOW_QUALITY` † (Minimum only) | `r.ShadowQuality` | integer `0–5` | smaller: lower dynamic shadow quality; `0` requests off |
+| `DM_UE_SHADOW_DISTANCE_SCALE` † | `r.Shadow.DistanceScale` | float `0–10` | smaller: shorter cascaded shadow distance |
+| `DM_UE_SHADOW_MAX_RESOLUTION` † | `r.Shadow.MaxResolution` | integer `0–8192` | smaller: lower shadow-map resolution cap |
+| `DM_UE_POPULATION_DENSITY_SCALE` † | `pm.PopulationDensityScale` | float `0–4` | smaller: fewer wandering NPCs (the PopulationManager may still throttle by frame time) |
+| `DM_UE_STATION_WALKERS` † | `SplineTraffic.MaxStationWalkers` | integer `0–500` | smaller: fewer pedestrians gathered at stations |
+| `DM_UE_STATION_WALKER_DISTANCE` † | `SplineTraffic.MaxStationDistance` | float `0–500` | smaller: station walkers spawn nearer their station |
+| `DM_UE_SEAT_FILLER_T3_SCALE` † | `SeatFiller.PerTickerT3Scale` | float `0–4` | smaller: fewer seated background NPCs (tier 3) |
+| `DM_UE_SEAT_FILLER_T4_SCALE` † | `SeatFiller.PerTickerT4Scale` | float `0–4` | smaller: fewer seated background NPCs (tier 4) |
+| `DM_UE_EMITTER_SPAWN_SCALE` † | `r.EmitterSpawnRateScale` | float `0–4` | smaller: fewer particles spawned |
+| `DM_UE_CLOUD_QUALITY` † | `r.AvaVolumetricClouds.Quality` | integer `0–5` | smaller: fewer volumetric-cloud raymarch steps |
+| `DM_UE_TEXTURE_POOL` † | `r.Streaming.PoolSize` | megabytes | smaller: less texture resident (the streamer drops top mips past the pool) |
+| `DM_UE_AA_QUALITY` | `r.PostProcessAAQuality` | integer `0–6` | smaller: cheaper temporal AA |
+| `DM_UE_BLOOM_QUALITY` | `r.BloomQuality` | integer `0–5` | smaller: cheaper bloom |
+| `DM_UE_MATERIAL_QUALITY` † (Minimum only) | `r.MaterialQualityLevel` | integer `0–3`, host-clamped (below) | non-linear: `0`=Low (Handheld), `1`=High, `2`=Medium (stock), `3`=Epic |
 
-The scanner verified each variable's registration in the base `v0` main binary. **Rewrite main with the updated `dm/tools/ue_cvar.py` and rebuild the host before using them**: older `main.fixups.tsv` files only name the frame-rate and texture-pool variables. A switch whose variable is missing is logged and skipped, as is an invalid value. No title-specific addresses are hardcoded in the host.
+AA/bloom quality select **shader permutations**: forcing them at runtime on this cooked Switch build makes materials fall back to grey checkerboard (verified on device), so the Dev tab does not export them — those groups apply through the ini `sg.` digits at boot instead. Material quality is the measured exception: UE4's `EMaterialQualityLevel` is non-monotonic (`0`=Low, `1`=High, `2`=Medium, `3`=Epic), and the Switch 2 cook holds only the Handheld Low (`0`, probe-confirmed on device with full color) and the stock Medium (`2`); High (`1`) and Epic (`3`) are stripped and render grey checkerboard. The Dev tab therefore exports `DM_UE_MATERIAL_QUALITY=0` **only at Shading Minimum** (never `1`/`3`), and the host (`hle_uecvar.c`) clamps any other value — including a manual `env.txt` line — back to `2` with a log line. Shadow quality and cloud quality tune safely on device and are kept.
+
+The scanner verified each variable's registration in the base `v0` main binary, and `main` has been rewritten with the updated `dm/tools/ue_cvar.py` (the `v0` fixups now name 20 `UE_CVAR:` variables; the patched binary itself is unchanged). A switch whose variable is missing is logged and skipped, as is an invalid value. No title-specific addresses are hardcoded in the host. (The loader's CVar-name buffer is 64 chars: `SplineTraffic.MaxStationDistance` is exactly 32.)
 
 These use the existing direct-value mechanism, writing both game/render copies only when different and reapplying if the game resets them. They do not execute Unreal console callbacks or sinks: a subsystem with cached settings may not respond immediately or at all; foliage density may require a new scene/rebuild, and only foliage authored for density scaling participates. They do not disable actor classes, AI, collision, quests or baked shadows. Visual effects and performance savings remain unvalidated on device.
 
-For the initial Instruments baseline, keep all six absent. For later A/B runs, uncomment **one** line at a time in `Documents/env.txt`, restart and use the same gameplay route:
+For the initial Instruments baseline, keep the Dev tab at its defaults (every group Low) and all switches absent. For later A/B runs, move **one** Dev-tab group at a time (or uncomment **one** line at a time in `Documents/env.txt`), restart and use the same gameplay route:
 
 ```ini
 # DM_UE_VIEW_DISTANCE_SCALE=0.75

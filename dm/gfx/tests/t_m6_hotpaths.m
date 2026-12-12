@@ -324,8 +324,8 @@ static void test_pkg_evict_sparse_treg(void) {
         int id_b = id_a + 1;
         mtl_reg_tex(id_a, &ts[i], NULL);
         mtl_reg_tex(id_b, &ts[i], NULL);
-        g_treg[id_a].used = 500;                                  // stale first descriptor
-        g_treg[id_b].used = (i < NACTIVE) ? 1000 : 500;           // active packages only fresh on second descriptor in chain
+        g_treg_hot[id_a].used = 500;                                  // stale first descriptor
+        g_treg_hot[id_b].used = (i < NACTIVE) ? 1000 : 500;           // active packages only fresh on second descriptor in chain
     }
     res_commit();
     CHECK(g_ntreg >= 16384, "sparse g_ntreg reached >= 16384 slots");

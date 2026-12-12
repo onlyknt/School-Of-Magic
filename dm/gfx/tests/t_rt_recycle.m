@@ -139,7 +139,7 @@ int main(void) { @autoreleasepool {
         slot_blocks = 0; for (int i = 0; i < 3; i++) slot_blocks += g_up_slot_blk[i] != nil;
         CHECK(waiting() == 0 && g_rh_trimmed == t0 + w0 && g_rh_bytes == 0, "a critical frees every waiting heap at the next submission's start");
         CHECK(!gh || !resident(gh), "the fresh heap leaves the residency set too");
-        CHECK(slot_blocks == 0, "the idle upload slots give back their staging blocks");
+        CHECK(slot_blocks >= 1, "the idle upload slots keep their primary staging blocks across a pressure trim (overflow/src-copy blocks only are dropped, so the next batch does not recreate 32 MiB blocks per trim)");
         CHECK(atomic_load(&g_mp_trims) == 1 && atomic_load(&g_mp_n[2]) == 1, "the trim is counted");
         mtl_sub_commit(); mtl_drain(); mtl_sub_begin();
     }

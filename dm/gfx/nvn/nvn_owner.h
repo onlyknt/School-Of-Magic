@@ -69,10 +69,12 @@ enum { NGHOST = 512,             // ghost entries kept once idle
 // Lookups (borrowed, see above)
 const void *own_live_ref(uint64_t k);       // the live entry
 const void *own_resolve_ref(uint64_t k);    // live, then ghost (a use of the ghost entry), then a texture pin
+const void *own_resolve_ref_peek(uint64_t k);   // the same, but a ghost hit is not stamped as a use: existence probes (pool_gpu's walk over retired descriptors) must not keep dead ghosts most-recently-used forever
 const void *own_ghost_ref_locked(uint64_t k);   // the ghost entry alone (no use stamp); caller holds g_smu
 void own_ghost_each_locked(void (^fn)(uint64_t serial, id o));   // every ghost entry; caller holds g_smu
 static inline id serial_get(uint64_t k) { return (__bridge id)own_live_ref(k); }
 static inline id tex_get(uint64_t k) { return (__bridge id)own_resolve_ref(k); }
+static inline id tex_get_peek(uint64_t k) { return (__bridge id)own_resolve_ref_peek(k); }   // boolean/existence probes only: same answer, no ghost use stamp
 
 // Changes (each takes g_smu)
 void serial_put(uint64_t k, id o);   // a live serial's object; the one it replaces is dropped
@@ -117,6 +119,12 @@ uint32_t own_pool_finalize_locked(const void *pool, CFSetRef also);
 typedef int (*own_alias_pred_fn)(id o);
 // Evicts up to `max` (0 = unlimited) unheld (!entry_holds && !tex_object_pinned) entries idle for at least `idle_subs` submissions matching `pred` (if non-NULL). Caller holds g_smu.
 uint32_t own_alias_evict_idle_locked(uint64_t sub, uint64_t idle_subs, own_alias_pred_fn pred, uint32_t max);
+// As above, and (when bytes_out is non-NULL) reports the drop in sharing-table-only private bytes (own_alias_unheld_locked().bytes: distinct non-buffer-backed textures, counted once) across the eviction, measured under the same g_smu hold. Wave 11.2: the footprint guardrail spends this against its need before hard-evicting packages. Caller holds g_smu.
+uint32_t own_alias_evict_idle_locked_bytes(uint64_t sub, uint64_t idle_subs, own_alias_pred_fn pred, uint32_t max, uint64_t *bytes_out);
+uint32_t own_alias_count(void);   // sharing-table entries (takes g_smu): pkg_sweep's growth trigger for idle eviction between sweeps
+size_t own_alias_private_est_bytes(void);   // Wave 13F: relaxed load, no lock: upper bound of private bytes in the sharing table (mtl_ws_guard's skip gate)
+// Drops sharing-table, live-serial and ghost entries whose texture is backed by the buffer at `bp` (a retired pool chunk), each a note; takes g_smu itself. By address alone: `bp` may already be freed (defer_drain/defer_kick ahead of the prun note), so it is never retained or messaged.
+uint32_t own_drop_backing_buf(const void *bp);
 void own_alias_at_locked(const void *pool, int64_t off, void (^fn)(const alias_key *k, id o));   // the entries that start at off in the pool (its cell of the index)
 void own_alias_each_locked(void (^fn)(const alias_key *k, id o));
 typedef struct { uint32_t n, cap, cells; uint64_t evicted, taken, pool_entries, looks; } own_alias_stats;   // entries, capacity, index cells, evicted with pools / on takeover in total, serial entries that went with their pools, entries takeovers looked at

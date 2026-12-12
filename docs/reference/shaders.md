@@ -267,7 +267,7 @@ Finding, keying and translating shaders (`dm/gfx/tools/shader_split.py`, `dmsh_b
 - **Symptom:** the split stays at 99% for many minutes and the remaining worker consumes nearly all memory on a 16 GB Mac.
 - **Cause:** the generic loose-file scanner reads the entire 15.6 GiB `w_allpac.mrg` into a Python bytes object and searches it repeatedly for embedded formats. Byte sequences that happen to match shader magics occur inside compressed textures and trigger extra searches.
 - **Fix:** for an `NXCX` texture archive, look for embedded signatures in overlapping 16 MiB chunks. Pass GLSLC candidate offsets to the existing validator through a read-only mapping. If a signature indicates another supported embedded format, use the ordinary loose-file scanner.
-- **Found on:** TSUKIHIME A piece of blue glass moon 1.0.2. The full split finished in 77–80 seconds on a 16 GB Apple M6 Mac mini with the files an external NVMe drive. The original run was stopped after 19 minutes 55 seconds and its worker peaked at a 15.6 GiB physical footprint. The original reader, run against the large archive using a mapping for comparison, also found zero shaders there.
+- **Found on:** TSUKIHIME A piece of blue glass moon 1.0.2. The full split finished in 77–80 seconds on a 16 GB Apple M6 Mac mini with the files on S790. The original run was stopped after 19 minutes 55 seconds and its worker peaked at a 15.6 GiB physical footprint. The original reader, run against the large archive using a mapping for comparison, also found zero shaders there.
 - **Check:** `dm/tools/tests/test_split_nxcx.py` compares both paths for a valid GLSLC record whose magic crosses the chunk boundary, and checks that a BNSH signature takes the ordinary path.
 
 ### Next Level Games archives of revision 4

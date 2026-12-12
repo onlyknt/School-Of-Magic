@@ -329,6 +329,12 @@ void dm_telemetry_log_startup(void *mtl_device) {
                     (f & DISPATCH_MEMORYPRESSURE_CRITICAL) ? "CRITICAL" : "WARN",
                     (f & DISPATCH_MEMORYPRESSURE_WARN) && (f & DISPATCH_MEMORYPRESSURE_CRITICAL) ? "+WARN" : "",
                     vi.phys_footprint / 1048576.0, avail / 1048576.0, unb / 1048576.0, eff / 1048576.0, vi.compressed / 1048576.0);
+                if (vi.phys_footprint > 4300ull << 20 && dm_ue_heap_used() > (1250ull << 20)) {   // Wave 8: return the UE zone's free pages before CRITICAL, off the replay thread, at most every 5 s
+                    static _Atomic uint64_t last_relief;
+                    uint64_t now = clock_gettime_nsec_np(CLOCK_MONOTONIC), prev = atomic_load_explicit(&last_relief, memory_order_relaxed);
+                    if (now - prev > 5000000000ull && atomic_compare_exchange_weak_explicit(&last_relief, &prev, now, memory_order_relaxed, memory_order_relaxed))
+                        dispatch_async(dispatch_get_global_queue(QOS_CLASS_UTILITY, 0), ^{ dm_ue_zone_relief(); });
+                }
             });
             dispatch_resume(mp_src);
         }

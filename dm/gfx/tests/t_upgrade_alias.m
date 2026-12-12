@@ -252,7 +252,7 @@ int main(void) { @autoreleasepool {
         pe = pbuf ? (const uint64_t *)((const uint8_t *)pbuf.contents + DMSH_POOL_HEAD) : NULL;
         dummy = pe ? pe[pn] : 0;
         CHECK(gpu != 0 && pe && pe[967] == dummy && g_walk_spent == spent_before, "pool_gpu leaves retired taken-over descriptor dummy without spending walk budget");
-        CHECK(tex_by_id(967) == nil && !g_treg[967].view && !tex_get(r2.serial), "tex_by_id on retired taken-over descriptor returns nil without allocating or ghosting");
+        CHECK(tex_by_id(967) == nil && !g_treg_hot[967].view && !tex_get(r2.serial), "tex_by_id on retired taken-over descriptor returns nil without allocating or ghosting");
         os_unfair_lock_unlock(&g_rmu);
         pthread_mutex_lock(&g_smu); int still_rep = own_shared_locked(rep_tex); pthread_mutex_unlock(&g_smu);
         CHECK(still_rep, "retired descriptor lookup does not evict the live replacement from g_alias");

@@ -454,17 +454,17 @@ int main(void) { @autoreleasepool {
     g_pool_walk = 0;
     os_unfair_lock_lock(&g_rmu);
     g_seen_sub = g_sub_serial - 1;
-    g_treg[27].used = 0;
+    g_treg_hot[27].used = 0;
     g_seen_todo[27 >> 5] |= 1u << (27 & 31);
     os_unfair_lock_unlock(&g_rmu);
     store_img(pr_w, 25, &mut_w0, p2, 0);
     mtl_sub_begin();
     g_seen_sub = g_sub_serial - 1;
-    g_treg[27].used = 0;
+    g_treg_hot[27].used = 0;
     g_seen_todo[27 >> 5] |= 1u << (27 & 31);
     ua_prepare_shader(cs_bindless, 5);
     CHECK(g_pool_walk == 0, "g_pool_walk is restored after ua_prepare_bindless");
-    CHECK(g_treg[27].used == 0, "ua_prepare_bindless does not stamp scanned IDs as slot-bind uses");
+    CHECK(g_treg_hot[27].used == 0, "ua_prepare_bindless does not stamp scanned IDs as slot-bind uses");
     CHECK(mtl_wait(mtl_sub_commit(), 5000000000ull), "13 submission completes");
 
     // 14. Active level-0 colour attachment in g_ua_bdirty must not split an open pass in ua_prepare_bindless

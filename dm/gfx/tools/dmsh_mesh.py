@@ -84,6 +84,9 @@ def compose(vs_src, gs_src, reads):
     (<geometry key>_bl3.metal) and the capture words it reads, in its record order."""
     if 2 in reads or not reads: raise ValueError('mesh: the kernel reads clip z or nothing')
     pulled, info = dmsh_pull.variant(vs_src)   # keeps main0 / main0_z only
+    if pulled is None and info == 'no stage input':   # Wave 13J: a shader that already pulls by [[vertex_id]] (UE4 packed fetch) needs no layout block
+        pulled, ainfo = dmsh_pull.already(vs_src)
+        if pulled is not None: info = ainfo
     if pulled is None or not isinstance(info, dict): raise ValueError(f'mesh: no pulling entry: {info}')
     words = dmsh_geometry.output_words(pulled)
     pulled = pulled.replace(' [[point_size]];', ';')   # a triangle mesh has no point size

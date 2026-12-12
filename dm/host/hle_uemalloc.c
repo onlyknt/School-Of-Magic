@@ -124,6 +124,11 @@ static inline void used_record(ue_tls_t *tls, int64_t d) {
 static int64_t ue_used_approx(void) {
     return atomic_load_explicit(&g_used, memory_order_relaxed) + (t_ue_tls ? t_ue_tls->used_delta : 0);
 }
+// The zone's committed bytes (telemetry.m's pressure relief gate) and its pressure relief: the zone
+// keeps freed magazine pages committed until relief, so at 1.75 GB in use they also pin the freed
+// remainder as dirty anonymous RAM - at CRITICAL that remainder is what XNU compresses (Wave 8).
+uint64_t dm_ue_heap_used(void) { int64_t u = ue_used_approx(); return u > 0 ? (uint64_t)u : 0; }
+void dm_ue_zone_relief(void) { if (g_zone) malloc_zone_pressure_relief(g_zone, 0); }
 
 // FMallocBinned3 leaves a freed small block untouched in a per-thread cache until it is reused, and games depend on it: TMap::Add(Key, *Found) grows the map, freeing the block Found
 // points into, and only then copies from it (SHIN MEGAMI TENSEI V: Vengeance's battle tasks). A malloc zone clears a freed block at once, so each thread keeps its FREED_RING most recently

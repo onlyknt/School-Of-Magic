@@ -6,6 +6,35 @@ static const p_draw *g_geo_vrange;
 static uint32_t g_geo_count;
 static uint64_t g_geo_hoisted, g_geo_hoist_runs;
 static int geo_hoist_on(void) { static int on = -1; if (on < 0) { const char *e = getenv("DM_NVN_GEO_HOIST"); on = !e || strcmp(e, "0"); } return on; }
+// Wave 13J: why geo_sync_cpu drained the GPU, counted by trigger (conversion/index/indirect) and by the
+// hazard set that fired (pend/sbw/gw/drw/over/other) - surfaced on the "geometry compute path" line
+// (mtl_geocomp_stats). DM_NVN_GEO_NOWAIT=1 (diagnostic A/B, default off): skip ONLY the index-read drain
+// in geo_prep - the indices are then read as they lie, stale if a GPU write to them is still in flight.
+enum { GEO_WAIT_CONV, GEO_WAIT_INDEX, GEO_WAIT_INDIRECT, GEO_WAIT_N };
+enum { GEO_WHY_PEND, GEO_WHY_SBW, GEO_WHY_GW, GEO_WHY_DRW, GEO_WHY_OVER, GEO_WHY_OTHER, GEO_WHY_N };
+static uint64_t g_geo_wait[GEO_WAIT_N], g_geo_wait_why[GEO_WHY_N], g_geo_nowait_skips;
+static uint64_t g_geo_gw_why[8];   // Wave 13K: gw_live_why buckets (GW_ALL..GW_HW), indices 1..7
+static const char *const g_geo_gw_name[8] = {"none", "all", "wide", "set-overflow", "page", "exact-overflow", "um", "hw"};
+static int geo_nowait_on(void) { static int on = -1; if (on < 0) { const char *e = getenv("DM_NVN_GEO_NOWAIT"); on = e && !strcmp(e, "1"); if (on) MLOG("DM_NVN_GEO_NOWAIT=1: geometry index buffers are read without draining the GPU first (diagnostic)"); } return on; }
+static int geo_hazard_why(uint64_t lo, uint64_t n) {   // the hazard set geo_cpu_hazard would fire on, for the counter only (recomputed once per actual wait)
+    if (!lo || !n || n > UINT64_MAX - lo) return GEO_WHY_OTHER;
+    if (drw_valid()) return drw_hits(lo, n) ? GEO_WHY_DRW : GEO_WHY_OTHER;
+    if (g_sbw_over) return GEO_WHY_OVER;
+    if (pend_hits(lo, n)) return GEO_WHY_PEND;
+    if (sbw_hits(lo, lo + n)) return GEO_WHY_SBW;
+    if (gw_live(lo, lo + n)) {
+        uint64_t fence = 0, rlo = 0, rhi = 0, qm = 0, wm = 0; int w = gw_live_why(lo, lo + n, &fence, &rlo, &rhi, &qm, &wm);   // Wave 13K provenance (first 16 GW hits print; the counters always move); Wave 13L: masks
+        if (w >= 1 && w < 8) g_geo_gw_why[w]++;
+        static uint64_t gw_hits;   // only geo waits reach here, on the replay thread
+        if (gw_hits++ < 16) { char wr[96] = ""; if (w == GW_WIDE) snprintf(wr, sizeof wr, " write [%#llx,%#llx)", (unsigned long long)rlo, (unsigned long long)rhi);
+            else if (w == GW_PAGE || w == GW_OVERX) snprintf(wr, sizeof wr, " qmask=%#llx wmask=%#llx", (unsigned long long)qm, (unsigned long long)wm);
+            MLOG("geo wait provenance #%llu: index [%#llx, +%llu) gw=%s fence %llu done %llu%s at frame %llu",
+                (unsigned long long)gw_hits, (unsigned long long)lo, (unsigned long long)n, g_geo_gw_name[w], (unsigned long long)fence,
+                (unsigned long long)g_done, wr, (unsigned long long)atomic_load(&g_cur_frame)); }
+        return GEO_WHY_GW;
+    }
+    return GEO_WHY_OTHER;
+}
 static id<MTLComputePipelineState> g_geo_lean_k[3];
 static void draw(const p_draw *dw, const p_draw_idx *di);
 static uint32_t draw_color_writes(NvProg *pr);
@@ -86,6 +115,7 @@ static void geo_pack_encode(id<MTL4ComputeCommandEncoder> ce, id<MTLComputePipel
 static int geo_index_wait(uint64_t address, uint64_t bytes) {
     static int always = -1;
     if (always < 0) { const char *e = getenv("DM_NVN_GEOMETRY_WAIT"); always = e && !strcmp(e, "always"); }
+    if (geo_nowait_on()) { g_geo_nowait_skips++; return 0; }   // Wave 13K: the diagnostic lives here, not in geo_sync_cpu - returning 0 lets geo_run_walk (may_wait=0) join its runs instead of bailing on the first job (log 2_2: hoisting collapsed 300->75 runs under NOWAIT)
     return always || !address || !bytes || bytes > (16ull << 20) || bytes > UINT64_MAX - address ||
            g_pend_over || nvn_sparse_alias(address, address + bytes) || geo_cpu_hazard(address, bytes);
 }
@@ -163,8 +193,9 @@ static void geo_draw(NvProg *pr, const p_draw *dw0, const p_draw_idx *di0, uint3
 // Returns 0 when the draw cannot be split (the caller reports it)
 enum { GEO_RUN_PRIMS = 4096 }; static const uint64_t GEO_RUN_SPAN = 64ull << 20;
 static int g_geo_split_depth;   // > 0 while geo_split draws its runs: they skip the GPU wait
-static int geo_sync_cpu(int *drained) {
+static int geo_sync_cpu(int *drained, int cause, uint64_t lo, uint64_t n) {
     if (*drained) return 1;
+    g_geo_wait[cause]++; if (lo) g_geo_wait_why[geo_hazard_why(lo, n)]++;
     mdi_wait();
     if (g_read_ev.signaledValue < g_read_v) return 0;
     memset(g_vconv, 0, sizeof g_vconv); *drained = 1;
@@ -175,7 +206,7 @@ static int geo_sync_cpu(int *drained) {
 // 1: read; 0: nothing to draw; -1: not readable or out of range (logged, as what). Used by the geometry and tessellation paths, which read their draws' vertices on the CPU
 static int geo_indirect_args(p_draw *dw, p_draw_idx *di, int *drained, const char *what) {
     uint64_t ind = dw ? dw->ind : di->ind; size_t n = dw ? 16 : 20;
-    if (geo_cpu_hazard(ind, n) && !geo_sync_cpu(drained)) return -1;
+    if (geo_cpu_hazard(ind, n) && !geo_sync_cpu(drained, GEO_WAIT_INDIRECT, ind, n)) return -1;   // Wave 13J
     uint32_t a[5] = {0};
     if (!nvn_host_readable(ind, n)) { MLOG("[RED] %s indirect arguments are not readable", what); return -1; }
     memcpy(a, (void *)(uintptr_t)ind, n);
@@ -437,11 +468,11 @@ static id<MTLFunction> geo_mesh_fn(NvProg *pr, const p_draw *dw, const p_draw_id
     int prim = dw ? dw->prim : di->prim, instances = dw ? dw->instances : di->instances, count = dw ? dw->count : di->count;
     NvShader *vs = pr->sh[0];
     int why = prim != 4 || count < 3 ? GCP_PRIM : instances > 1 ? GCP_INST : (dw ? dw->ind : di->ind) ? GCP_IND : di && (S.restart.on || di->itype < 0 || di->itype > 2) ? GCP_INDEX :
-              S.rast_discard || S.tf_on ? GCP_RAST : !vs || !vs->has_pull || vs->layer_out || vs->discard_fn || !vs->fn ? GCP_VS : pr->sh[3] || pr->sh[4] ? GCP_STAGES : -1;
+              S.rast_discard || S.tf_on ? GCP_RAST : !vs || vs->layer_out || vs->discard_fn || !vs->fn ? GCP_VS : pr->sh[3] || pr->sh[4] ? GCP_STAGES : -1;   // Wave 13J: !has_pull no longer refuses here - dmsh_mesh can compose a mesh entry for a shader that already pulls by vertex_id; the library lookup below decides (a miss with no pulling entry is still GCP_VS)
     if (why >= 0) { g_geo_why = why; return nil; }
     NvShader *lean = geo_lean_pick(pr, NULL, 3, instances); if (!lean) { g_geo_why = GCP_LEAN; return nil; }
     // the last pair's answer, without a key string and a dictionary lookup a draw (strong references: a pair cannot be freed and another take its addresses)
-    if (vs == g_geo_mesh_last.vs && lean == g_geo_mesh_last.lean) { if (!g_geo_mesh_last.f) g_geo_why = GCP_NOLIB; return g_geo_mesh_last.f; }
+    if (vs == g_geo_mesh_last.vs && lean == g_geo_mesh_last.lean) { if (!g_geo_mesh_last.f) g_geo_why = vs->has_pull ? GCP_NOLIB : GCP_VS; return g_geo_mesh_last.f; }   // Wave 13J
     if (!vs->geo_mesh) vs->geo_mesh = [NSMutableDictionary dictionary];
     NSString *k = @(lean->key); id f = vs->geo_mesh[k];
     if (!f) {
@@ -459,7 +490,7 @@ static id<MTLFunction> geo_mesh_fn(NvProg *pr, const p_draw *dw, const p_draw_id
         vs->geo_mesh[k] = f = f ?: NSNull.null;
     }
     g_geo_mesh_last.vs = vs; g_geo_mesh_last.lean = lean; g_geo_mesh_last.f = f == NSNull.null ? nil : f;
-    if (!g_geo_mesh_last.f) g_geo_why = GCP_NOLIB;
+    if (!g_geo_mesh_last.f) g_geo_why = vs->has_pull ? GCP_NOLIB : GCP_VS;   // Wave 13J
     return g_geo_mesh_last.f;
 }
 static nvn_hmap g_pso_mesh = {.klen = sizeof(pso_key)}; static os_unfair_lock g_pso_mesh_lock = OS_UNFAIR_LOCK_INIT;
@@ -905,7 +936,7 @@ static int geo_mesh_draw(__unsafe_unretained NvProg *pr, const p_draw *dw, const
     g_geo_omit_colors = 0;
     // The draw bound the geometry stage's arguments in the vertex table and the vertex stage's for its raster program: those stages encode again. The fragment stage's block is the one
     // the raster program's fragment shader had, from the same bindings, so it stays: re-encoded at every mesh draw, it moved in the frame arena and its address split every run (geo_mesh_ft_change)
-    { uint64_t f = g_args_gen[1], fn1 = g_args_ngen[1]; g_geo_program = nil; g_geo_mesh.on = 0; args_dirty_all(); if (!g_geo_mesh.miss) { g_args_gen[1] = f; g_args_ngen[1] = fn1; g_gme.gen = g_args_ngen[2]; } }   // the fragment bindings' generation, as the draw wrote its block
+    { uint64_t f = g_args_gen[1], fn1 = g_args_ngen[1], fk[4], fg = g_args_ggen[1]; for (int k = 0; k < 4; k++) fk[k] = g_args_kgen[1][k]; g_geo_program = nil; g_geo_mesh.on = 0; args_dirty_all(); if (!g_geo_mesh.miss) { g_args_gen[1] = f; g_args_ngen[1] = fn1; g_args_ggen[1] = fg; for (int k = 0; k < 4; k++) g_args_kgen[1][k] = fk[k]; g_gme.gen = g_args_ngen[2]; } }   // the fragment bindings' generations (incl. Wave 13J per-kind), as the draw wrote its block
     if (g_geo_mesh.miss) { g_geo_mesh_wait++; g_geo_why = GCP_PSO; return 0; }
     // the kernel's storage writes, noted as its arguments were encoded (always: geo_mesh_encode), so a drain's list of later writes holds them (g_wr_geo, drw_valid)
     swrite_note(pr); udc_note_draw(pr, 0); g_wr_epoch++; g_wr_geo++; g_mdx_epoch++;
@@ -998,7 +1029,7 @@ static int geo_prep(NvProg *pr, const p_draw *dw0, const p_draw_idx *di0, geo_jo
     int drained = g_geo_split_depth != 0;
     if (geo_conversion_hazard(vs)) {
         if (!may_wait) return -1;
-        if (!geo_sync_cpu(&drained)) return 0;
+        if (!geo_sync_cpu(&drained, GEO_WAIT_CONV, 0, 0)) return 0;   // Wave 13J: trigger counted; the offending stream is not identified (conversion hazards need a vertex stream the hazard scan found)
     }
     if (ind && geo_indirect_args(dw0 ? &j->dw : NULL, di0 ? &j->di : NULL, &drained, "geometry") <= 0) return 0;
     int prim = dw0 ? j->dw.prim : j->di.prim, topology = nvn_geo_topology(prim);
@@ -1010,7 +1041,7 @@ static int geo_prep(NvProg *pr, const p_draw *dw0, const p_draw_idx *di0, geo_jo
     if (topology < 0 || count > (1 << 22)) { if (may_wait) MLOG("[RED] geometry primitive %d or count %d exceeds the assembly path", prim, count); return 0; }
     if (!drained && di0 && geo_index_wait(j->di.ibuf, (uint64_t)count << j->di.itype)) {
         if (!may_wait) return -1;
-        if (!geo_sync_cpu(&drained)) return 0;
+        if (!geo_sync_cpu(&drained, GEO_WAIT_INDEX, j->di.ibuf, (uint64_t)count << j->di.itype)) return 0;   // Wave 13J: Hogwarts' e71111f0 pair (no vertex attributes, not indirect) can only wait here
     }
     if (cp_on()) { if (drained) g_cp_geo_waited++; else g_cp_geo_safe++; }
     // The kernel for this topology and the reader, looked up by name once per geometry shader: building the names on every draw took about 40 % of geo_prep's time
@@ -1430,6 +1461,6 @@ static __attribute__((noinline)) void geo_draw_compute(__unsafe_unretained NvPro
         enc_c_dispatch(ce, MTLSizeMake((g_geo_run[i].packed_size / 4 + 63) / 64, 1, 1), MTLSizeMake(64, 1, 1));
     }
     if (ce) enc_c_end(ce);
-    args_dirty_all(); g_enc_pso = nil; g_enc_dss = nil; g_ed.ok = 0;
+    args_dirty_all_tag(GG_GEO); g_enc_pso = nil; g_enc_dss = nil; g_ed.ok = 0;   // Wave 13L tag
     geo_raster(j0, n == 1);
 }

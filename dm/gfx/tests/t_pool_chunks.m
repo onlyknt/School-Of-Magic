@@ -60,6 +60,24 @@ int main(void) { @autoreleasepool {
     CHECK("a long range in one buffer", big.length >= 100 * MB && g_npool == n1 + 1);
     id<MTLBuffer> again = look(base + 300 * MB + 4096, 4096);
     CHECK("its stride keeps the long chunk", again == big);
+    {   // a lookup starting inside an existing multi-stride chunk and reaching past its end absorbs the whole chunk
+        id<MTLBuffer> absorbed = look(base + 44 * MB, 24 * MB);
+        pthread_mutex_lock(&g_mu); int pk1 = pool_peek(base + 41 * MB), pk2 = pool_peek(base + 47 * MB); pthread_mutex_unlock(&g_mu);
+        CHECK("an absorbed chunk's strides name the buffer that replaced it", pk1 >= 0 && pk2 >= 0 && g_pools[pk1].buf == absorbed && g_pools[pk2].buf == absorbed);
+        CHECK("the cross-stride chunk it superseded left the table", g_pools[pk1].buf != cross);
+        id<MTLBuffer> absorbed2 = look(base + 56 * MB, 24 * MB);   // starts two strides into absorbed's chunk and reaches past its end: the chunk's earlier strides must not dangle
+        pthread_mutex_lock(&g_mu); pk1 = pool_peek(base + 41 * MB); pthread_mutex_unlock(&g_mu);
+        CHECK("strides before the lookup's own keep naming the replacement buffer", pk1 >= 0 && g_pools[pk1].buf == absorbed2);
+    }
+    {   // a lengthened chunk covers the strides it reaches and supersedes theirs: no two buffers of the pool overlap
+        int overlaps = 0;
+        for (int x = 0; x < g_npool; x++) { if (g_pools[x].key != mem || !g_pools[x].buf) continue;
+            uintptr_t x0 = (uintptr_t)g_pools[x].buf.contents, x1 = x0 + g_pools[x].buf.length;
+            for (int y = x + 1; y < g_npool; y++) { if (g_pools[y].key != mem || !g_pools[y].buf) continue;
+                uintptr_t y0 = (uintptr_t)g_pools[y].buf.contents, y1 = y0 + g_pools[y].buf.length;
+                if (x0 < y1 && y0 < x1) overlaps = 1; } }
+        CHECK("the pool's chunk buffers are disjoint", !overlaps);
+    }
     // The pool's end
     CHECK("past the end: not found", !mtl_gpu_addr(base + GB - 8, 64, &mb, &mo, &gpu));
     CHECK("at the end: found", mtl_gpu_addr(base + GB - 8, 8, &mb, &mo, &gpu));
@@ -164,7 +182,7 @@ int main(void) { @autoreleasepool {
         mtl_sub_begin(); os_unfair_lock_lock(&g_rmu);
         pool_gpu(0, MTLTextureType2D, 0, 0, &tb);
         const uint64_t *e = (const uint64_t *)((const uint8_t *)tb.contents + DMSH_POOL_HEAD); uint64_t dummy = e[*(const uint32_t *)tb.contents];   // the entry past the table's IDs
-        #define UNREAD(x, i) (!g_treg[i].view && (stand_on() ? g_treg[i].stand && (x)[i] == g_treg[i].stand_rid : (x)[i] == dummy))
+        #define UNREAD(x, i) (!g_treg_hot[i].view && (stand_on() ? g_treg[i].stand && (x)[i] == g_treg[i].stand_rid : (x)[i] == dummy))
         CHECK("the table's head holds the bitmap's address", *(const uint64_t *)((const uint8_t *)tb.contents + 8) == g_seen_buf.gpuAddress);
         CHECK("unread textures are not made: a stand-in, and the dummy for a render target no pass has written", UNREAD(e, 301) && UNREAD(e, 302) && e[303] == dummy && !g_treg[303].stand);
         uint64_t was = e[301];   // its stand-in, or the dummy
@@ -173,7 +191,7 @@ int main(void) { @autoreleasepool {
         mtl_sub_begin(); os_unfair_lock_lock(&g_rmu);
         pool_gpu(0, MTLTextureType2D, 0, 0, &tb2);
         const uint64_t *e2 = (const uint64_t *)((const uint8_t *)tb2.contents + DMSH_POOL_HEAD);
-        CHECK("a read texture goes in, past the budget", g_treg[301].view && e2[301] == g_treg[301].view_rid && e2[301] != dummy);
+        CHECK("a read texture goes in, past the budget", g_treg_hot[301].view && e2[301] == g_treg_hot[301].view_rid && e2[301] != dummy);
         CHECK("and into the table a draw already encoded reads", e[301] != dummy && e[301] != was && !g_treg[301].stand);
         CHECK("an unread one is still not made", UNREAD(e2, 302));
         CHECK("a read render target no pass wrote stays the dummy", e2[303] == dummy);
@@ -264,13 +282,13 @@ int main(void) { @autoreleasepool {
         int before = g_npool;
         CHECK("unknown extent: not the short chunk the cache holds", mtl_gpu_addr(at, 1, &mb, &mo, &gpu) && (__bridge id<MTLBuffer>)mb != short_view);
         id<MTLBuffer> whole = (__bridge id<MTLBuffer>)mb;
-        CHECK("unknown extent: one buffer of the whole pool", (uint64_t)(uintptr_t)whole.contents <= ub && (uint64_t)(uintptr_t)whole.contents + whole.length == ub + GB && g_npool == before + 1);
+        CHECK("unknown extent: one buffer of the whole pool", (uint64_t)(uintptr_t)whole.contents <= ub && (uint64_t)(uintptr_t)whole.contents + whole.length == ub + GB && g_npool == before);   // the whole-pool buffer replaces the short chunk: net unchanged
         CHECK("its GPU address is the buffer's", gpu == whole.gpuAddress + mo);
         for (unsigned k = 1; k < 20; k++) CHECK("unknown extent at other strides: the same buffer", mtl_gpu_addr(ub + k * 32 * MB + 4, 1, &mb, &mo, &gpu) && (__bridge id<MTLBuffer>)mb == whole);
         CHECK("at the end, unknown: the same buffer", mtl_gpu_addr(ub + GB - 8, 1, &mb, &mo, &gpu) && (__bridge id<MTLBuffer>)mb == whole);
-        CHECK("and lookups of known length take it too", look(ub + 700 * MB, 4096) == whole && g_npool == before + 1);
+        CHECK("and lookups of known length take it too", look(ub + 700 * MB, 4096) == whole && g_npool == before);
         int kept = 0; for (int i = 0; i < g_npool; i++) kept |= g_pools[i].buf == short_view;
-        CHECK("the short chunk stays for what was encoded with it", kept);
+        CHECK("the superseded short chunk left the table (its buffer retires deferred, resident while an entry wraps it)", !kept);
         // The GPU reaches 96 MB past the address through it, past what the 64 MB guess held
         NSError *err = nil;
         id<MTLLibrary> lib = [g_dev newLibraryWithSource:@"#include <metal_stdlib>\nusing namespace metal; kernel void beyond(device uchar *p [[buffer(0)]]) { p[96u * 1024u * 1024u] = 0x7b; }" options:nil error:&err];

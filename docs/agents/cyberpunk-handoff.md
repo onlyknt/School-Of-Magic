@@ -4,7 +4,7 @@ The Switch 2 build `0400DDB020648000`, update `v262144`, reaches gameplay on App
 
 ## Reproduce the benchmark
 
-The local build root is `<build folder>/0400DDB020648000_build`. Its provisional profile and detailed game notes are in `profile/0400DDB020648000/`. The installed build used the build-gated `patched_v262144_shader_cache` and the local Mac shader library `shader/cache/b-71df44ea44be.img` with 6,754 shaders. If the chain changes, rebuild that profile's shaders, then rebuild the host with the current chain. Check the host's startup line for the loaded chain and shader count. The first-stage and second-stage null controls had the same cause. Another REDengine worker saw a record before initialization finished. The local profile's `patches.py` delays publication until the record is ready, gated to main build `afd670b6ba27b9e68d268e601bf91acd`.
+The local build root is `/Volumes/S790/nsp/cyberpunk 2077/0400DDB020648000_build`. Its provisional profile and detailed game notes are in `profile/0400DDB020648000/`. The installed build used the build-gated `patched_v262144_shader_cache` and the local Mac shader library `shader/cache/b-71df44ea44be.img` with 6,754 shaders. If the chain changes, rebuild that profile's shaders, then rebuild the host with the current chain. Check the host's startup line for the loaded chain and shader count. The first-stage and second-stage null controls had the same cause. Another REDengine worker saw a record before initialization finished. The local profile's `patches.py` delays publication until the record is ready, gated to main build `afd670b6ba27b9e68d268e601bf91acd`.
 
 The landing rebase built all 6,754 Mac shaders with chain `bcda968cb25a`. The new pack is in `shader/landing-rebase/`, and its matching `shader_map.tsv`, `c1_full.tsv` and `cb_extent.tsv` are in `shader/landing-profile/0400DDB020648000/`. Point `DM_MSL_DIR` and `DM_NVN_SHMAP` there when testing the rebuilt host. The FPS and GPU numbers below are from the earlier live build and its saved settings.
 
@@ -13,10 +13,10 @@ Keep the save's Quality setting and 1920×1080 temporal MetalFX output. Internal
 ```sh
 export DM_KEYS='f2100:B~f15,f2400:B~f15,f3000:Plus~f20,f3300:T0.125x0.40~f9,f3330:A~f20,f4810:B~f15'
 export DM_WINDOW=1 DM_METAL_HUD=1 DM_FOCUS_KEEP=1 DM_NVN_DLSS_BILINEAR=0
-export DM_NVN_TSV=/tmp/nomad-frame.tsv DM_NVN_TSV_CALLS=0
+export DM_NVN_TSV=/private/tmp/nomad-frame.tsv DM_NVN_TSV_CALLS=0
 ```
 
-Keep just one game process active during timing. For a frame-level breakdown, use `DM_NVN_GPUPROF=every:61` and parse the log with `dm/tools/gpuprof.py`. Use `DM_NVN_PASSDUMP` on one representative frame for draw states and pass boundaries. Read the corresponding `@frame_ms`, `@gpu_ms`, `@upload_gpu_ms`, `@draws` and `@faults` rows. Upload queue time can overlap main GPU time. On the original Mac, `the local queue-shadow-open helper script` opened the live HUD and a local capture-runner helper ran isolated copies. The scripts and generated host variants are local diagnostics. They can be reconstructed from the game note, [build instructions](../development.md) and [debugging guide](05-debugging.md).
+Keep just one game process active during timing. For a frame-level breakdown, use `DM_NVN_GPUPROF=every:61` and parse the log with `dm/tools/gpuprof.py`. Use `DM_NVN_PASSDUMP` on one representative frame for draw states and pass boundaries. Read the corresponding `@frame_ms`, `@gpu_ms`, `@upload_gpu_ms`, `@draws` and `@faults` rows. Upload queue time can overlap main GPU time. On the original Mac, `/private/tmp/nxnative-nomad-queue-shadow-open.sh` opened the live HUD and `/private/tmp/nxnative-nomad-capture-runner.py` ran isolated copies. The scripts and generated host variants are local diagnostics. They can be reconstructed from the game note, [build instructions](../development.md) and [debugging guide](05-debugging.md).
 
 ## Gameplay
 

@@ -127,7 +127,7 @@ int main(void) { @autoreleasepool {
     CHECK(g_treg[3].retired && entry(b6, 3) != dummy_of(b6), "the finalized texture's ID still resolves in this submission");
     CHECK(snap()->trans_gen == g_treg_trans_gen && lists(&snap()->trans, 3), "the table lists it as an owner-held retired view");
     CHECK(mtl_wait(mtl_sub_commit(), 5000000000ull), "the submission completed");
-    CHECK(g_treg[3].view != NULL, "its view stays cached while the ghost table still holds the texture");
+    CHECK(g_treg_hot[3].view != NULL, "its view stays cached while the ghost table still holds the texture");
     builds = g_stat_pool_builds; uint64_t schg = g_stat_pool_schg;
     id<MTLBuffer> b7 = table();
     CHECK(g_stat_pool_builds == builds && g_stat_pool_schg == schg, "a plain next submission does not re-walk owner-held retired IDs");
@@ -146,7 +146,7 @@ int main(void) { @autoreleasepool {
     table(); h_nvnTextureFinalize(&t4);
     id<MTLBuffer> b9 = table();
     CHECK(g_treg[4].retired && entry(b9, 4) != dummy_of(b9), "the finalized texture's ID resolves to the shared texture");
-    CHECK(g_treg[4].view && lists(&snap()->trans, 4), "its view stays cached while no takeover happened, and the table lists it");
+    CHECK(g_treg_hot[4].view && lists(&snap()->trans, 4), "its view stays cached while no takeover happened, and the table lists it");
     builds = g_stat_pool_builds; schg = g_stat_pool_schg;
     id<MTLBuffer> b9b = table();
     CHECK(g_stat_pool_builds == builds && g_stat_pool_schg == schg && entry(b9b, 4) == entry(b9, 4), "another plain submission does not re-walk owner-held retired ID 4");
@@ -159,7 +159,7 @@ int main(void) { @autoreleasepool {
     CHECK(alias_taken() > taken, "texture 5 took the storage over");
     CHECK(g_stat_pool_builds == builds && entry(b10, 5) != dummy_of(b10) && entry(b10, 4) == entry(b9, 4), "the takeover builds no table, and ID 4 keeps its entry in that submission");
     CHECK(g_treg_ep == ep, "nor sends every texture ID down the slow path");
-    CHECK(!g_treg[4].view, "ID 4's view went at the submission's end after takeover");
+    CHECK(!g_treg_hot[4].view, "ID 4's view went at the submission's end after takeover");
     schg = g_stat_pool_schg;
     id<MTLBuffer> b11 = table();
     CHECK(g_stat_pool_builds == builds && g_stat_pool_schg == schg + 1 && entry(b11, 4) != dummy_of(b11), "the next submission takes ID 4 again without building the table");
@@ -179,7 +179,7 @@ int main(void) { @autoreleasepool {
     builds = g_stat_pool_builds; patched = g_stat_pool_patched; kept = g_stat_pool_kept;
     id<MTLBuffer> b12 = table();
     CHECK(g_stat_pool_builds == builds && g_stat_pool_patched + g_stat_pool_kept > patched + kept, "a registration past the budget patches the table");
-    #define LEFT_OUT(buf, i) (!g_treg[i].view && (stand_on() ? g_treg[i].stand && entry(buf, i) == g_treg[i].stand_rid : entry(buf, i) == dummy_of(buf)))   // not the texture: its stand-in
+    #define LEFT_OUT(buf, i) (!g_treg_hot[i].view && (stand_on() ? g_treg[i].stand && entry(buf, i) == g_treg[i].stand_rid : entry(buf, i) == dummy_of(buf)))   // not the texture: its stand-in
     CHECK(LEFT_OUT(b12, 6) && snap()->left > 0 && !snap()->left_req, "the unread texture is left out");
     h_nvnTextureFinalize(&t6); table();
     CHECK(g_treg[6].retired && !tex_get(((const tex_t *)&t6)->serial) && LEFT_OUT(snap()->buf, 6), "finalized, it is still left out: nothing made it");
@@ -190,7 +190,7 @@ int main(void) { @autoreleasepool {
     CHECK(b13 != b12b && entry(b12b, 6) == b12b_e6 && entry(b13, 6) != dummy_of(b13), "a read updates the table via copy-on-write past the budget without mutating the prior buffer");
     CHECK(s->trans_gen == g_treg_trans_gen && lists(&s->trans, 6), "listed as a retired registration on the table");
     os_unfair_lock_unlock(&g_rmu); CHECK(mtl_wait(mtl_sub_commit(), 5000000000ull), "the submission completed");
-    CHECK(g_treg[6].view != NULL, "the owner-held retired view stays cached without a takeover");
+    CHECK(g_treg_hot[6].view != NULL, "the owner-held retired view stays cached without a takeover");
     builds = g_stat_pool_builds;
     id<MTLBuffer> b14 = table();
     CHECK(g_stat_pool_builds == builds && entry(b14, 6) != dummy_of(b14), "the next submission keeps ID 6 without building the table");

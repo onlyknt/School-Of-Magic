@@ -2932,6 +2932,7 @@ static void tsummary(uint64_t frame) {
     { static uint64_t pi, pc, pd, pf; uint64_t ci = atomic_load_explicit(&g_cum_sub_instr, memory_order_relaxed), cc = atomic_load_explicit(&g_cum_sub_cpu_ns, memory_order_relaxed), ps_, dr_; mtl_stats(&ps_, &dr_);   // translation layer
       if (pf && frame > pf && dr_ > pd) LOG("[nvn] translation up to frame %llu: %.0f instructions per draw, submit per frame %.2f M instructions / CPU %.3f ms, %.0f draws per frame", frame,
           (double)(ci - pi) / (double)(dr_ - pd), (ci - pi) / 1e6 / (double)(frame - pf), (cc - pc) / 1e6 / (double)(frame - pf), (double)(dr_ - pd) / (double)(frame - pf));
+      { void mtl_rprof_report(uint64_t); void mtl_htab_stats_report(uint64_t); mtl_rprof_report(frame); mtl_htab_stats_report(frame); }   // Wave 13A: DM_NVN_REPLAY_PROF buckets + htab path counters (self-gating)
       { static uint64_t py, pk, pw; uint64_t cy = atomic_load_explicit(&g_cum_sub_cyc, memory_order_relaxed), ck = atomic_load_explicit(&g_cum_sub_sys_ns, memory_order_relaxed), cw = atomic_load_explicit(&g_cum_sub_wall_ns, memory_order_relaxed);
         if (pf && frame > pf && ci > pi && cy > py) { double nf = (double)(frame - pf), cyc = (double)(cy - py), cpu = (double)(cc - pc);
           qos_class_t qc = QOS_CLASS_UNSPECIFIED; int rp = 0; pthread_get_qos_class_np(pthread_self(), &qc, &rp);
@@ -2993,9 +2994,51 @@ static void slow_emit(uint64_t f) {
 static int rt_on(void) { static int v = -1; if (v < 0) { const char *e = getenv("DM_RT"); v = !(e && !strcmp(e, "0")); if (!v) LOG("[nvn] DM_RT=0: no thread gets a time-constraint policy (QoS only)"); } return v; }
 static int rt_frame_on(void) { static int v = -1; if (v < 0) { const char *e = getenv("DM_RT_FRAME"); v = !(e && !strcmp(e, "0")); if (!v && rt_on()) LOG("[nvn] DM_RT_FRAME=0: only the acquire thread declares a time-constraint policy"); } return v; }
 static int rt_comp_fixed_ms(void) { static int v = -2; if (v == -2) { const char *e = getenv("DM_RT_COMP"); v = e && *e && strcmp(e, "auto") ? atoi(e) : -1; } return v; }   // −1 = auto
+// Wave 13B: with DM_RT_FRAME=1 the encode thread also joins priority-97 RT alongside queue replay
+// and acquire; on A18 Pro (2 P-cores) the three declared computations (~65 ms) oversubscribe one
+// 33.33 ms period. DM_RT_ENCODE defaults to 0 on iPhone with <= 2 P-cores (encode thread stays at
+// USER_INITIATED, see rt_register), 1 elsewhere so host tests are unchanged.
+static int rt_encode_on(void) {
+    static int v = -1;
+    if (v < 0) {
+        const char *e = getenv("DM_RT_ENCODE");
+        if (e && *e) v = atoi(e) != 0;
+        else {
+#if TARGET_OS_IPHONE
+            int pc = 0; size_t sz = sizeof pc;
+            v = (!sysctlbyname("hw.perflevel0.physicalcpu", &pc, &sz, NULL, 0) && pc > 0 && pc <= 2) ? 0 : 1;
+#else
+            v = 1;
+#endif
+        }
+        if (!v && rt_on() && rt_frame_on())
+            LOG("[nvn] DM_RT_ENCODE=0: encode thread runs at USER_INITIATED (off priority-97 RT) to avoid 3-thread RT oversubscription on 2 P-cores");
+    }
+    return v;
+}
+static double rt_frame_comp_cap_ms(void) {
+    static double v = -1.0;
+    if (v < 0.0) {
+        const char *e = getenv("DM_RT_FRAME_COMP_CAP_MS");
+        v = (e && *e) ? atof(e) : 0.0;
+        if (v < 0.0) v = 0.0;
+        if (v > 0.0) LOG("[nvn] DM_RT_FRAME_COMP_CAP_MS=%.2f: frame RT threads capped at %.2f ms computation", v, v);
+    }
+    return v;
+}
+static uint64_t rt_period_override_ns(void) {
+    static int64_t v = -1;
+    if (v < 0) {
+        const char *e = getenv("DM_RT_PERIOD_MS");
+        double ms = (e && *e) ? atof(e) : 0.0;
+        v = (ms >= 4.0 && ms <= 50.0) ? (int64_t)(ms * 1e6) : 0;
+        if (v > 0) LOG("[nvn] DM_RT_PERIOD_MS=%.3f: time-constraint policy period overridden to %.3f ms", ms, v / 1e6);
+    }
+    return (uint64_t)v;
+}
 #define RT_THREADS 8
 typedef struct {
-    const char *name; mach_port_t port; uint64_t tid; int acq;   // tid: the thread's ID (pthread_threadid_np), which the port is checked against before another thread acts on it; acq: an acquire thread
+    const char *name; mach_port_t port; uint64_t tid; int acq, enc;   // acq: acquire thread; enc: deferred Metal encode thread (Wave 13B: DM_RT_ENCODE)
     nvn_rt r; uint64_t cyc;   // the thread's cycles at its last sample
     _Atomic uint64_t period_ns, comp_us;   // the period and computation declared (0: none), read by the thread policy line
     unsigned ndecl; int retired;   // retired: an acquire thread that stopped acquiring, put back on the standard policy (rt_retire); the slot may go to the next acquire thread
@@ -3008,20 +3051,33 @@ static rt_thr g_rtt[RT_THREADS]; static _Atomic int g_rtt_n;
 static _Atomic uint64_t g_rt_frame_ns;   // the period the acquire thread declares; the frame threads follow it
 static pthread_mutex_t g_rt_mu = PTHREAD_MUTEX_INITIALIZER;   // the acquire threads' slots (rt_acquire): several threads may acquire, and one retires another's
 static void rt_init(rt_thr *t, const char *name, int acq, uint64_t tid) {   // on the thread itself
-    t->name = name; t->acq = acq; t->tid = tid; t->port = pthread_mach_thread_np(pthread_self());
+    t->name = name; t->acq = acq; t->enc = (name && !strcmp(name, "encode thread")); t->tid = tid; t->port = pthread_mach_thread_np(pthread_self());
     memset(&t->r, 0, sizeof t->r); t->cyc = 0; t->ndecl = 0; t->retired = 0; atomic_store(&t->period_ns, 0); atomic_store(&t->comp_us, 0);
     atomic_store(&t->seen_ns, 0);
     atomic_store(&t->frames, 0); atomic_store(&t->demoted, 0); atomic_store(&t->cpu_ns, 0); atomic_store(&t->cycles, 0); atomic_store(&t->ready, 1);
 }
 static uint64_t rt_self_tid(void) { uint64_t id = 0; pthread_threadid_np(NULL, &id); return id; }
+static int rt_allowed(const rt_thr *t) { return rt_on() && (t->acq || (rt_frame_on() && (!t->enc || rt_encode_on()))); }
 static rt_thr *rt_register(const char *name, int acq) {   // on the thread itself
     int i = atomic_fetch_add(&g_rtt_n, 1); if (i >= RT_THREADS) { atomic_fetch_sub(&g_rtt_n, 1); return NULL; }
-    rt_thr *t = &g_rtt[i]; rt_init(t, name, acq, rt_self_tid()); return t;
+    rt_thr *t = &g_rtt[i]; rt_init(t, name, acq, rt_self_tid());
+    // Always an elevated QoS first (USER_INTERACTIVE, or USER_INITIATED for the encode thread when
+    // DM_RT_ENCODE keeps it off RT on 2-P-core iPhones, Wave 13B): a time-constraint declaration (rt_declare) supersedes it when
+    // one lands, but until then -- and whenever thermal-2 power clamping overrides RT placement --
+    // the thread must not sit at its creator's UNSPECIFIED class, which thermal pressure parks on
+    // the efficiency cores (Hogwarts Legacy Session 1 at DM_RT_FRAME=0: 4% P-core share, 1.48 GHz,
+    // a 3.7x per-instruction loss; "NVN queue replay" thread's QoS 0 in log 14). Previously this ran
+    // only inside !rt_allowed(t), so RT-allowed replay/encode threads kept QoS 0 until (unless) the
+    // kernel honoured their time-constraint policy.
+    qos_class_t q = (t->enc && !rt_encode_on()) ? QOS_CLASS_USER_INITIATED : QOS_CLASS_USER_INTERACTIVE;
+    pthread_set_qos_class_self_np(q, 0);
+    return t;
 }
-static int rt_allowed(const rt_thr *t) { return rt_on() && (t->acq || rt_frame_on()); }
 static void rt_declare(rt_thr *t, uint64_t period_ns, double comp_ms) {
     static mach_timebase_info_data_t tb; if (!tb.denom) mach_timebase_info(&tb);
-    double cap = period_ns * 0.9 / 1e6; if (comp_ms > cap) comp_ms = cap; if (comp_ms < 1) comp_ms = 1;
+    double cap = period_ns * 0.9 / 1e6;
+    if (!t->acq) { double fc = rt_frame_comp_cap_ms(); if (fc > 0.0 && fc < cap) cap = fc; }
+    if (comp_ms > cap) comp_ms = cap; if (comp_ms < 1) comp_ms = 1;
     uint64_t comp_ns = (uint64_t)(comp_ms * 1e6);
     thread_time_constraint_policy_data_t p = {
         .period = (uint32_t)(period_ns * tb.denom / tb.numer), .computation = (uint32_t)(comp_ns * tb.denom / tb.numer),
@@ -3445,6 +3501,8 @@ static uint64_t present_period(const win_t *o) {
 // Declaring the longer hold let the performance controller move the game to the efficiency cores at half the clock (TOTK on an iPhone: 3.4 → 1.5 GHz and 65% → 5% on performance
 // cores within 10 frames of a step to 30), where 60 fps no longer fits and every trial back to it fails. A step the game fixes itself (BotW's VFR override) is declared as it is
 static uint64_t rt_period_ns(const win_t *o, uint64_t period) {
+    uint64_t ov = rt_period_override_ns();
+    if (ov && period) return ov;
     int c = fps_step_cap();
     if (!period || !c || !fstep_on() || (dm_fps_state && __atomic_load_n((uint32_t *)(dm_fps_state + 0x24), __ATOMIC_RELAXED))) return period;
     int kmin = fstep_hz() / c;

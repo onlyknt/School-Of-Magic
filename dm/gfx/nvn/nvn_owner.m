@@ -179,6 +179,22 @@ static CFMutableSetRef g_alias_set;                           // the textures in
 static uint64_t g_alias_evicted, g_alias_taken, g_alias_pool_entries, g_alias_looks;   // shared textures evicted on pool Finalize / when another texture took over their storage, serial entries that went with their pool, and entries takeovers looked at, in total (the memory report)
 static _Atomic uint64_t g_alias_takeover_gen;
 uint64_t own_alias_takeover_gen(void) { return atomic_load_explicit(&g_alias_takeover_gen, memory_order_acquire); }
+// Wave 13F: upper bound of the private (non-buffer-backed) texture bytes the sharing table holds -
+// the sum over ENTRIES of the estimator own_alias_evict_idle_locked_impl uses (the same texture
+// under two keys counts twice: an overestimate, the safe direction for the guardrail skip below).
+// alias_put/alias_del are g_alias's only writers (under g_smu), so updates need no lock of their
+// own; readers load relaxed and never take g_smu.
+static _Atomic uint64_t g_alias_priv_est;
+static uint64_t alias_priv_est(id o) {
+    return o && [o respondsToSelector:@selector(allocatedSize)] && !([o respondsToSelector:@selector(buffer)] && ((id<MTLTexture>)o).buffer)
+        ? ((id<MTLResource>)o).allocatedSize : 0;
+}
+static void alias_priv_add(id o, int d) {
+    uint64_t sz = alias_priv_est(o); if (!sz) return;
+    if (d > 0) atomic_fetch_add_explicit(&g_alias_priv_est, sz, memory_order_relaxed);
+    else { uint64_t cur = atomic_load_explicit(&g_alias_priv_est, memory_order_relaxed); atomic_store_explicit(&g_alias_priv_est, cur > sz ? cur - sz : 0, memory_order_relaxed); }
+}
+size_t own_alias_private_est_bytes(void) { return (size_t)atomic_load_explicit(&g_alias_priv_est, memory_order_relaxed); }
 int own_shared_locked(id o) { return g_alias_set && o && CFSetContainsValue(g_alias_set, (__bridge const void *)o); }
 int own_keeps_locked(id o) { return tex_object_pinned(o) || own_shared_locked(o); }
 static void obj_drop(id o) { own_hook_drop(o, own_keeps_locked(o)); }   // caller holds g_smu
@@ -189,6 +205,7 @@ static int alias_del(const alias_key *k) {
     void *old = nvn_hm_del(&g_alias, k);
     if (!old) return 0;
     alias_index(k, 0); nvn_hm_del(&g_alias_seen, k);
+    alias_priv_add((__bridge id)old, -1);   // before the release hands the object away
     id o = CFBridgingRelease(old);
     if (g_alias_set) CFSetRemoveValue(g_alias_set, (__bridge const void *)o);
     gone_note((__bridge const void *)o);
@@ -198,7 +215,7 @@ static int alias_del(const alias_key *k) {
 static void alias_put(const alias_key *k, id o, uint64_t seen) {   // an entry k had is retired first: replaced in the map alone, it stayed in g_alias_set and was released at once
     if (nvn_hm_get(&g_alias, k)) alias_del(k);
     if (!g_alias_set) g_alias_set = CFSetCreateMutable(NULL, 0, NULL);
-    hm_put_id(&g_alias, k, o); alias_index(k, 1); CFSetAddValue(g_alias_set, (__bridge const void *)o); if (seen) alias_seen(k, seen);
+    hm_put_id(&g_alias, k, o); alias_priv_add(o, 1); alias_index(k, 1); CFSetAddValue(g_alias_set, (__bridge const void *)o); if (seen) alias_seen(k, seen);
 }
 id own_alias_get_locked(const alias_key *k) { return hm_get_id(&g_alias, k); }
 id own_alias_peek(const alias_key *k) { pthread_mutex_lock(&g_smu); id o = hm_get_id(&g_alias, k); pthread_mutex_unlock(&g_smu); return o; }
@@ -384,16 +401,24 @@ static void ghost_del_locked(uint64_t k) {   // k's ghost entry goes with its pl
     id old = hm_get_id(&g_ghost, &k); if (!old) return;
     ghost_held_add((__bridge void *)old, -1); obj_drop(old); hm_del_id(&g_ghost, &k); own_note(k);
 }
-// Idle entries past NGHOST go, least recently used first, at most `budget` of them; the first entry in use ends the walk (every one after it was used later)
-static void ghost_trim(unsigned budget) {
+// Idle entries past NGHOST go, least recently used first, at most `budget` of them; the first entry in use ends the walk (every one after it was used later).
+// Past 1,536 entries (a transition spike: 7,000+ ghosts in Hogwarts Legacy, locking at the cap every
+// 300 frames in long runs) the idle thresholds halve -
+// entries touched within the full window are a working set being rebound, entries past half of it are
+// stale bindless slots whose next bind rebuilds them - so the backlog drains instead of ratcheting.
+static void ghost_trim_n(unsigned budget, uint64_t frame_idle, uint64_t sub_idle) {
     uint64_t frame = own_hook_frame(), sub = own_hook_submission();
     for (; budget && g_ghost.n > NGHOST && g_ghost_lru; budget--) {
         const ghost_use *u = g_ghost_lru;
-        if (frame - u->frame < GHOST_IDLE && sub - u->sub < GHOST_IDLE_SUBS) break;
+        if (frame - u->frame < frame_idle && sub - u->sub < sub_idle) break;
         ghost_del_locked(u->serial);
     }
 }
-void own_ghost_trim(void) { pthread_mutex_lock(&g_smu); ghost_trim(GHOST_TRIM); pthread_mutex_unlock(&g_smu); }
+static void ghost_trim(unsigned budget) {
+    if (g_ghost.n > 1536) ghost_trim_n(budget, GHOST_IDLE / 2, GHOST_IDLE_SUBS / 2);
+    else ghost_trim_n(budget, GHOST_IDLE, GHOST_IDLE_SUBS);
+}
+void own_ghost_trim(void) { pthread_mutex_lock(&g_smu); ghost_trim(g_ghost.n > 1536 ? GHOST_TRIM * 2 : GHOST_TRIM); pthread_mutex_unlock(&g_smu); }
 const void *own_ghost_ref_locked(uint64_t k) { return g_ghost.n ? nvn_hm_get(&g_ghost, &k) : NULL; }
 void own_ghost_each_locked(void (^fn)(uint64_t serial, id o)) {
     if (!g_ghost.n) return;
@@ -403,12 +428,14 @@ void own_ghost_each_locked(void (^fn)(uint64_t serial, id o)) {
         uint64_t k; memcpy(&k, nvn_hm_key(&g_ghost, i), 8); fn(k, (__bridge id)v);
     }
 }
-const void *own_resolve_ref(uint64_t k) {
+static const void *resolve_ref_common(uint64_t k, int stamp_use) {
     pthread_mutex_lock(&g_smu); const void *o = nvn_hm_get(&g_by_serial, &k);
-    if (!o && g_ghost.n && (o = nvn_hm_get(&g_ghost, &k))) ghost_used(k);
+    if (!o && g_ghost.n && (o = nvn_hm_get(&g_ghost, &k)) && stamp_use) ghost_used(k);
     if (!o) { tex_pin *pin = nvn_hm_get(&g_tex_pins, &k); if (pin) o = pin->object; }
     pthread_mutex_unlock(&g_smu); return o;
 }
+const void *own_resolve_ref(uint64_t k) { return resolve_ref_common(k, 1); }
+const void *own_resolve_ref_peek(uint64_t k) { return resolve_ref_common(k, 0); }
 static void tex_put_locked(uint64_t k, id o) {   // serials from 2^62 up are external textures (mtl_ext_tex), never initialized by the game
     nvn_hmap *m = k >= (1ull << 62) || nvn_hm_get(&g_tex_live, &k) ? &g_by_serial : &g_ghost;
     id old = hm_get_id(m, &k);
@@ -417,7 +444,7 @@ static void tex_put_locked(uint64_t k, id o) {   // serials from 2^62 up are ext
     else if (m == &g_ghost) g_ghost_puts++;
     hm_put_id(m, &k, o); tex_pin *pin = nvn_hm_get(&g_tex_pins, &k); if (pin) tex_pin_set(pin, o); own_note(k);
     count_add(m == &g_by_serial ? &g_by_serial_held : &g_ghost_held, (__bridge void *)o, 1);
-    if (m == &g_ghost) { ghost_used(k); ghost_trim(2); }   // two per put: idle entries drain faster than new ones come
+    if (m == &g_ghost) { ghost_used(k); ghost_trim(g_ghost.n > 2048 ? 32 : 2); }   // two per put normally; a transition/outdoor spike (225 puts/frame, 4,886 ghosts) drains 32 per put so the backlog clears in seconds, not minutes (Wave 11)
 }
 void tex_put(uint64_t k, id o) { pthread_mutex_lock(&g_smu); tex_put_locked(k, o); pthread_mutex_unlock(&g_smu); }
 
@@ -527,6 +554,67 @@ static void drop_entries_naming_locked(CFSetRef gone, int live, int ghost, uint6
     for (uint32_t i = 0; i < nk; i++) { if (i < nlive) live_del_locked(ks[i]); else ghost_del_locked(ks[i]); }   // each a note
     *serials = ks; *nserials = nk;
 }
+// The pool buffer a texture (or a view of one) is backed by, as a raw address: NULL for
+// non-buffer-backed storage. Address only: the caller compares it against a retired chunk's
+// address, which may name a buffer defer_drain has already freed.
+static const void *tex_backing_buf_ptr(id o) {
+    if (!o || ![o respondsToSelector:@selector(parentTexture)]) return NULL;
+    id<MTLTexture> root = (id<MTLTexture>)o;
+    while (root.parentTexture) root = root.parentTexture;
+    if (![root respondsToSelector:@selector(buffer)]) return NULL;
+    return (__bridge const void *)root.buffer;
+}
+// Drop the sharing-table, live-serial and ghost entries whose texture wraps the buffer at `bp`
+// (a retired pool chunk from nvn_mtl.m's big_retire_locked): count_add counted the buffer under
+// every such entry, so own_retire kept the chunk in g_retire_wait (wired) until the game finalized
+// each serial that ever touched it - 16-20 pools / 192-224 MB stuck "freed but alive" under
+// Hogwarts Legacy. Each dropped entry is a note (live_del_locked/ghost_del_locked), so the next
+// bind re-resolves onto the replacement buffer and the chunk's counts reach zero at fence pace.
+// Pinned textures stay. The held counts (count_add counted `bp` once per entry wrapping it, pins
+// included) bound each table walk, as in drop_entries_naming_locked.
+// `bp` is compared by address alone and never retained or messaged: prun notes carry it as a raw
+// pointer and defer_drain (mtl_sub_begin, or defer_kick off the submit thread) may free a chunk
+// with no entry holding it before treg_sparse_notes consumes the note - Wave 5 crashed on ARC's
+// objc_retain of the freed buffer at this function's prologue (log 5/6, f813/f1218). Entries
+// still naming `bp` keep it alive themselves (the tables retain their textures, which retain
+// their backing buffer), so a walk that finds nothing wraps a dead address harmlessly.
+// Takes g_smu itself: callers hold g_rmu at most, never g_smu or g_mu. -> entries dropped.
+uint32_t own_drop_backing_buf(const void *bp) {
+    if (!bp) return 0;
+    uint32_t dropped = 0;
+    pthread_mutex_lock(&g_smu);
+    if (g_alias.n) {
+        alias_key *aks = NULL; uint32_t na = 0, acap = 0;
+        for (uint32_t i = 0; i < g_alias.cap; i++) {
+            void *v = nvn_hm_val(&g_alias, i);
+            if (!v || tex_backing_buf_ptr((__bridge id)v) != bp) continue;
+            if (na == acap) { acap = acap ? acap * 2 : 32; aks = realloc(aks, acap * sizeof *aks); if (!aks) ODIE("alias buf drop"); }
+            memcpy(&aks[na++], nvn_hm_key(&g_alias, i), sizeof *aks);
+        }
+        for (uint32_t j = 0; j < na; j++) { alias_del(&aks[j]); dropped++; }
+        free(aks);
+    }
+    if (entry_holds(bp)) {
+        nvn_hmap *tables[] = {&g_by_serial, &g_ghost};
+        nvn_hmap *held[] = {&g_by_serial_held, &g_ghost_held};
+        for (unsigned t = 0; t < 2; t++) {
+            uintptr_t bk = (uintptr_t)bp;
+            uintptr_t want = tables[t]->n ? (uintptr_t)nvn_hm_get(held[t], &bk) : 0;
+            if (!want) continue;
+            uint64_t *ks = NULL; uint32_t nk = 0, kcap = 0;
+            for (uint32_t i = 0; i < tables[t]->cap && nk < want; i++) {
+                void *v = nvn_hm_val(tables[t], i);
+                if (!v || tex_backing_buf_ptr((__bridge id)v) != bp || tex_object_pinned((__bridge id)v)) continue;
+                if (nk == kcap) { kcap = kcap ? kcap * 2 : 64; ks = realloc(ks, kcap * sizeof *ks); if (!ks) ODIE("serial buf drop"); }
+                memcpy(&ks[nk++], nvn_hm_key(tables[t], i), sizeof *ks);
+            }
+            for (uint32_t j = 0; j < nk; j++) { if (t == 0) live_del_locked(ks[j]); else ghost_del_locked(ks[j]); dropped++; }
+            free(ks);
+        }
+    }
+    pthread_mutex_unlock(&g_smu);
+    return dropped;
+}
 // A memory pool's Finalize. On NVN it ends the pool's memory, and with it every texture made on that storage, whether or not the game has finalized the texture objects yet.
 // - The pool's textures leave the sharing table (the keys collected first, then deleted: deletion shifts entries back). The sharing table used not to evict: Mario's pools stay for
 //   good, so entries are bounded; Engage frees pools on scene changes and rebuilds on new ones, so the old pools' render targets and other private textures stayed in the table
@@ -573,9 +661,16 @@ uint32_t own_pool_finalize_locked(const void *pool, CFSetRef also) {
     if (n) own_epoch();   // no note for the sharing table: the IDs of the pool's textures are many, and its finalize marks them gone besides (each serial entry that went has its note)
     return n;
 }
-uint32_t own_alias_evict_idle_locked(uint64_t sub, uint64_t idle_subs, own_alias_pred_fn pred, uint32_t max) {
-    if (!g_alias.n) return 0;
+static uint32_t own_alias_evict_idle_locked_impl(uint64_t sub, uint64_t idle_subs, own_alias_pred_fn pred, uint32_t max, uint64_t *bytes_out) {
+    // Wave 13B: one g_alias sweep instead of two own_alias_unheld_locked walks (before/after)
+    // around the eviction. bytes_out is the same number: the private-texture bytes of the
+    // evicted candidates (unique pointers, buffer-backed excluded as in
+    // own_alias_unheld_locked) that no remaining key still names afterwards.
+    if (!g_alias.n) { if (bytes_out) *bytes_out = 0; return 0; }
     alias_key stack_ks[64], *ks = stack_ks;
+    typedef struct { const void *ptr; uint64_t sz; } ev_priv;
+    ev_priv stack_pv[64], *pv = stack_pv; uint32_t npv = 0, pv_cap = 64;
+    CFMutableSetRef pv_seen = NULL;
     uint32_t n = 0, cap = 64, limit = max ? max : UINT32_MAX;
     for (uint32_t i = 0; i < g_alias.cap && n < limit; i++) {
         void *v = nvn_hm_val(&g_alias, i);
@@ -594,12 +689,50 @@ uint32_t own_alias_evict_idle_locked(uint64_t sub, uint64_t idle_subs, own_alias
             ks = nks; cap = ncap;
         }
         ks[n++] = *k;
+        if (bytes_out) {
+            if (!pv_seen) pv_seen = CFSetCreateMutable(NULL, 0, NULL);
+            if (!CFSetContainsValue(pv_seen, v) && [o respondsToSelector:@selector(allocatedSize)] &&
+                !([o respondsToSelector:@selector(buffer)] && ((id<MTLTexture>)o).buffer)) {
+                CFSetAddValue(pv_seen, v);
+                if (npv == pv_cap) {
+                    uint32_t ncap = pv_cap * 2;
+                    ev_priv *np = (pv == stack_pv) ? malloc(ncap * sizeof *np) : realloc(pv, ncap * sizeof *np);
+                    if (!np) ODIE("no memory for idle alias private bytes");
+                    if (pv == stack_pv) memcpy(np, stack_pv, npv * sizeof *np);
+                    pv = np; pv_cap = ncap;
+                }
+                pv[npv++] = (ev_priv){v, ((id<MTLResource>)o).allocatedSize};
+            }
+        }
     }
+    if (!n) { if (pv_seen) CFRelease(pv_seen); if (pv != stack_pv) free(pv); if (bytes_out) *bytes_out = 0; return 0; }
     for (uint32_t j = 0; j < n; j++) alias_del(&ks[j]);
     if (ks != stack_ks) free(ks);
-    if (n) { atomic_fetch_add_explicit(&g_alias_takeover_gen, 1, memory_order_release); own_note(0); g_alias_evicted += n; }
+    atomic_fetch_add_explicit(&g_alias_takeover_gen, 1, memory_order_release); own_note(0); g_alias_evicted += n;
+    if (bytes_out) {
+        uint64_t freed = 0;
+        if (npv) {
+            // Subtract any candidate still named by another remaining key (pointer-only scan:
+            // the evicted objects may already be freed, so nothing is messaged after alias_del).
+            for (uint32_t i = 0; i < g_alias.cap && CFSetGetCount(pv_seen); i++) {
+                void *v = nvn_hm_val(&g_alias, i);
+                if (v) CFSetRemoveValue(pv_seen, v);
+            }
+            for (uint32_t k = 0; k < npv; k++) if (CFSetContainsValue(pv_seen, pv[k].ptr)) freed += pv[k].sz;
+        }
+        *bytes_out = freed;
+    }
+    if (pv_seen) CFRelease(pv_seen);
+    if (pv != stack_pv) free(pv);
     return n;
 }
+uint32_t own_alias_evict_idle_locked(uint64_t sub, uint64_t idle_subs, own_alias_pred_fn pred, uint32_t max) {
+    return own_alias_evict_idle_locked_impl(sub, idle_subs, pred, max, NULL);
+}
+uint32_t own_alias_evict_idle_locked_bytes(uint64_t sub, uint64_t idle_subs, own_alias_pred_fn pred, uint32_t max, uint64_t *bytes_out) {
+    return own_alias_evict_idle_locked_impl(sub, idle_subs, pred, max, bytes_out);
+}
+uint32_t own_alias_count(void) { pthread_mutex_lock(&g_smu); uint32_t n = (uint32_t)g_alias.n; pthread_mutex_unlock(&g_smu); return n; }
 own_dead_stats own_alias_dead_locked(uint32_t now, uint32_t idle, own_use_fn use_of, uint32_t max, uint64_t **serials, uint32_t *nserials) {
     own_dead_stats st = {0}; *serials = NULL; *nserials = 0;
     if (!g_alias.n) return st;

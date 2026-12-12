@@ -58,7 +58,7 @@ static void descriptor_replacement(void) {
     mtl_reg_tex(1,&a,NULL); mtl_reg_tex(2,&a,NULL); mtl_reg_tex(3,&a,NULL);
     mtl_reg_tex(2,&b,NULL); mtl_reg_tex(3,NULL,NULL);
     mtl_tex_release(&a);
-    CHECK(g_treg[1].retired && !g_treg[2].retired && !g_treg[3].ok, "replacing middle and head descriptors preserves serial ownership");
+    CHECK(g_treg[1].retired && !g_treg[2].retired && !g_treg_hot[3].ok, "replacing middle and head descriptors preserves serial ownership");
     mtl_reg_tex(1,&b,NULL); mtl_reg_tex(2,NULL,NULL);
     CHECK(!nvn_hm_get(&g_treg_serial,&a.serial), "replacing the last descriptor removes the old serial");
     mtl_tex_release(&b);
@@ -91,12 +91,12 @@ static void finalized_upload(int write_after_record) {
     mtl_reg_tex(2, (const tex_t *)&tex, NULL);
     mtl_sub_begin();
     id<MTLTexture> before = tex_by_id(1), second = tex_by_id(2); uint64_t compatible_id = 0;
-    CHECK(before && second && g_treg[1].view && g_treg[2].view, "live descriptors cache their texture");
+    CHECK(before && second && g_treg_hot[1].view && g_treg_hot[2].view, "live descriptors cache their texture");
     CHECK(tex_fit(2, second, MTLTextureType2DArray, NVN_DPF_FLOAT, &compatible_id) && g_treg[2].alt, "live descriptor caches a compatible view");
     CHECK(mtl_wait(mtl_sub_commit(),5000000000ull), "initial descriptor uploads completed");
     h_nvnTextureFinalize(&tex);
     CHECK(mtl_cpu_tex_count() == 0, "finalized texture leaves the live CPU set");
-    CHECK(!g_treg[1].view && !g_treg[2].view && !g_treg[2].alt, "finalization retires every descriptor's cached views");
+    CHECK(!g_treg_hot[1].view && !g_treg_hot[2].view && !g_treg[2].alt, "finalization retires every descriptor's cached views");
     // Reuse the API object: commands and registered descriptors must use their snapshots.
     memset(&tex, 0xa5, sizeof tex);
     state_reset(); memset(&R,0,sizeof R); mtl_sub_begin(); mtl_exec(nvn_rec_linear(handle, NULL));
@@ -107,7 +107,7 @@ static void finalized_upload(int write_after_record) {
     CHECK(registered && registered.width == 4, "finalized registered descriptor resolves a Metal texture");
     CHECK(tex_fit(2, tex_by_id(2), MTLTextureType2DArray, NVN_DPF_FLOAT, &compatible_id), "late compatible view resolves");
     CHECK(mtl_wait(mtl_sub_commit(),5000000000ull), "registered descriptor upload completed");
-    CHECK(!g_treg[1].view && !g_treg[2].view && !g_treg[2].alt, "late descriptor views retire at submission end");
+    CHECK(!g_treg_hot[1].view && !g_treg_hot[2].view && !g_treg[2].alt, "late descriptor views retire at submission end");
     // Resolve again: a retired serial may already hold an NvPkg in the ghost cache.
     mtl_sub_begin(); mtl_exec(nvn_rec_linear(handle, NULL));
     CHECK(mtl_wait(mtl_sub_commit(),5000000000ull), "recorded snapshot can be replayed again");

@@ -123,6 +123,35 @@ def _drop_entries(msl, keep):
         out.append(lines[i]); i += 1
     return '\n'.join(out)
 
+def already(msl) -> 'tuple[str, dict] | tuple[None, str]':
+    """A vertex shader that already pulls: no stage input at all (variant declines it as 'no stage input'), its
+    entry points read their vertex data themselves keyed by [[vertex_id]] - Unreal Engine 4's packed-vertex
+    fetch (a texture read by vertex index, Hogwarts Legacy's e71111f0d960712f_b). For dmsh_mesh.compose, whose
+    entries are rewritten as functions taking the vertex id explicitly, such a shader needs no layout block:
+    the source is itself with only main0 / main0_z kept. Wave 13J. Not a pulling library for the host: variant
+    still declines it, so no <key>_bp is built and the reflection keeps no 'pull' (the host's hybrid/pull paths
+    must not engage for a shape they never drew). Returns (source, info) or (None, reason)"""
+    if re.search(r'\nstruct main0_in\n\{', msl): return None, 'has a stage input'
+    entries = {}
+    for entry in ('main0', 'main0_z'):
+        hdr = re.search(r'\nvertex main0_out %s\(([^\n]*)\)\n\{\n' % entry, msl)
+        if not hdr:
+            if entry == 'main0': return None, 'main0 signature not recognized'
+            continue
+        rest = hdr.group(1)
+        params = _params(rest)
+        ok = bool(re.search(r'\[\[vertex_id\]\]', rest))   # the fetch key a mesh entry supplies per index; without it the body cannot be run per vertex
+        for p in params:
+            a = re.fullmatch(r'(.+?) (\w+) \[\[(\w+)(?:\((\d+)\))?\]\]', p)
+            if not a: return None, 'a parameter not understood: ' + p[:60]
+            if a[3] in ('vertex_id', 'instance_id', 'base_instance', 'base_vertex'): continue
+            if a[3] == 'buffer' and int(a[4]) not in (12, 13): continue   # dmsh_mesh's draw/geometry slots
+            return None, 'a parameter a mesh entry cannot supply: ' + p[:60]
+        if not ok: return None, 'no [[vertex_id]] parameter'
+        entries[entry] = 1
+    if 'using namespace metal;' not in msl: return None, 'no "using namespace metal;"'
+    return _drop_entries(msl, tuple(entries)), {'entry': 'main0', **({'entry_z': 'main0_z'} if 'main0_z' in entries else {}), 'slot': None, 'inputs': [], 'already': True}
+
 def variant(msl) -> 'tuple[str, dict] | tuple[None, str]':
     m = re.search(r'\nstruct main0_in\n\{\n(.*?)\n\};', msl, re.S)
     if not m: return None, 'no stage input'   # reads no vertex attribute: its pipelines have no vertex descriptor to vary

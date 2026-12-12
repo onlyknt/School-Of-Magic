@@ -48,7 +48,7 @@ int main(void) { @autoreleasepool {
     os_unfair_lock_lock(&g_rmu); seen_stamp_used(g_tu_now, 1); os_unfair_lock_unlock(&g_rmu);
     g_tu_now = 1400;
     uint32_t old = g_tu_now - 400;
-    for (int i = 0; i < NT; i++) { g_treg[ID0 + i].used = i == 1 ? g_tu_now : old; pk[i]->used_tu = i == 1 ? g_tu_now : old; }
+    for (int i = 0; i < NT; i++) { g_treg_hot[ID0 + i].used = i == 1 ? g_tu_now : old; pk[i]->used_tu = i == 1 ? g_tu_now : old; }
     uint64_t was_n = g_evict_n;
     pk[0] = pk[1] = pk[2] = pk[3] = nil;
     atomic_store(&g_mp_want, 2);
@@ -56,7 +56,7 @@ int main(void) { @autoreleasepool {
     CHECK("one texture freed", g_evict_n == was_n + 1);
     CHECK("the idle texture's serial no longer resolves to its copy", tex_get(t[0].serial) == nil);
     CHECK("the used, GPU-written and pinned ones stay", tex_get(t[1].serial) && tex_get(t[2].serial) && tex_get(t[3].serial));
-    CHECK("its texture ID is marked", g_treg[ID0].evicted && !g_treg[ID0].view && !pool_seen(ID0));
+    CHECK("its texture ID is marked", g_treg[ID0].evicted && !g_treg_hot[ID0].view && !pool_seen(ID0));
     defer_drain_wait(); mtl_sub_begin(); finish(); mtl_drain(); defer_drain_wait();
     @autoreleasepool { id<MTLTexture> c = copy[0]; CHECK("the freed copy left the residency set", !c || !resident(c)); }
     @autoreleasepool { id<MTLTexture> c = copy[1]; CHECK("the used one is still resident", c && resident(c)); }
@@ -71,11 +71,11 @@ int main(void) { @autoreleasepool {
     os_unfair_lock_lock(&g_rmu); seen_stamp_used(g_tu_now, 1); os_unfair_lock_unlock(&g_rmu);
     // Without memory pressure (and sweep off) nothing goes
     g_sweep_on = 0;
-    for (int i = 0; i < NT; i++) { g_treg[ID0 + i].used = old; NvPkg *p = tex_get(t[i].serial); if ([p isKindOfClass:[NvPkg class]]) p->used_tu = old; }
+    for (int i = 0; i < NT; i++) { g_treg_hot[ID0 + i].used = old; NvPkg *p = tex_get(t[i].serial); if ([p isKindOfClass:[NvPkg class]]) p->used_tu = old; }
     was_n = g_evict_n; mtl_sub_begin(); finish();
     CHECK("no pressure, no eviction", g_evict_n == was_n && tex_get(t[0].serial));
     // A small device's sweep (pkg_sweep): the same texture, idle again, goes without pressure; the next sweep waits PKG_SWEEP_DS
-    for (int i = 0; i < NT; i++) { g_treg[ID0 + i].used = i == 1 ? g_tu_now : old; NvPkg *p = tex_get(t[i].serial); if ([p isKindOfClass:[NvPkg class]]) p->used_tu = i == 1 ? g_tu_now : old; }
+    for (int i = 0; i < NT; i++) { g_treg_hot[ID0 + i].used = i == 1 ? g_tu_now : old; NvPkg *p = tex_get(t[i].serial); if ([p isKindOfClass:[NvPkg class]]) p->used_tu = i == 1 ? g_tu_now : old; }
     g_sweep_on = 1; g_sweep_last = 0; was_n = g_evict_n; uint64_t sweep0 = g_sweep_n;
     mtl_sub_begin(); finish();
     CHECK("a small device's sweep frees the idle texture without pressure", g_evict_n == was_n + 1 && g_sweep_n == sweep0 + 1 && tex_get(t[0].serial) == nil);
@@ -83,7 +83,7 @@ int main(void) { @autoreleasepool {
     ((uint32_t *)g_seen_buf.contents)[ID0 / 32] |= 1u << (ID0 % 32);
     CHECK("a read makes it again", entry(ID0, NULL) != dummy && [tex_get(t[0].serial) isKindOfClass:[NvPkg class]]);
     os_unfair_lock_lock(&g_rmu); seen_stamp_used(g_tu_now, 1); os_unfair_lock_unlock(&g_rmu);
-    { NvPkg *p = tex_get(t[0].serial); if (p) p->used_tu = old; } g_treg[ID0].used = old;
+    { NvPkg *p = tex_get(t[0].serial); if (p) p->used_tu = old; } g_treg_hot[ID0].used = old;
     was_n = g_evict_n; mtl_sub_begin(); finish();
     CHECK("the next sweep waits PKG_SWEEP_DS", g_evict_n == was_n && tex_get(t[0].serial));
     g_tu_now += PKG_SWEEP_DS;
@@ -95,23 +95,23 @@ int main(void) { @autoreleasepool {
     ((uint32_t *)g_seen_buf.contents)[ID0 / 32] |= 1u << (ID0 % 32);
     CHECK("reloaded for sustained-pressure check", entry(ID0, NULL) != dummy && [tex_get(t[0].serial) isKindOfClass:[NvPkg class]]);
     os_unfair_lock_lock(&g_rmu); seen_stamp_used(g_tu_now, 1); os_unfair_lock_unlock(&g_rmu);
-    { NvPkg *p = tex_get(t[0].serial); if (p) p->used_tu = g_tu_now; } g_treg[ID0].used = g_tu_now;
-    g_treg[ID0 + 1].used = g_tu_now; { NvPkg *p = tex_get(t[1].serial); if (p) p->used_tu = g_tu_now; }
+    { NvPkg *p = tex_get(t[0].serial); if (p) p->used_tu = g_tu_now; } g_treg_hot[ID0].used = g_tu_now;
+    g_treg_hot[ID0 + 1].used = g_tu_now; { NvPkg *p = tex_get(t[1].serial); if (p) p->used_tu = g_tu_now; }
     // On macOS default mp_act_level() is 2: warn (1) alone does not trigger sustained sweep
     mem_pressure_event(1);
     g_tu_now += PKG_IDLE_DS + PKG_SWEEP_DS;
-    g_treg[ID0 + 1].used = g_tu_now; { NvPkg *p = tex_get(t[1].serial); if (p) p->used_tu = g_tu_now; }
+    g_treg_hot[ID0 + 1].used = g_tu_now; { NvPkg *p = tex_get(t[1].serial); if (p) p->used_tu = g_tu_now; }
     was_n = g_evict_n; mtl_sub_begin(); finish();
     CHECK("below mp_act_level sustained warn does not evict on macOS", TARGET_OS_IPHONE || (g_evict_n == was_n && tex_get(t[0].serial)));
     // Critical (2) arrives while texture 0 is fresh: initial mem_trim evicts nothing and stamps g_sweep_last
-    g_treg[ID0].used = g_tu_now; { NvPkg *p = tex_get(t[0].serial); if (p) p->used_tu = g_tu_now; }
+    g_treg_hot[ID0].used = g_tu_now; { NvPkg *p = tex_get(t[0].serial); if (p) p->used_tu = g_tu_now; }
     mem_pressure_event(2);
     was_n = g_evict_n; uint64_t mp_trims0 = atomic_load(&g_mp_trims), mp_freed0 = atomic_load(&g_mp_freed); sweep0 = atomic_load(&g_sweep_n);
     mtl_sub_begin(); finish();
     CHECK("fresh texture survives initial critical trim", g_evict_n == was_n && tex_get(t[0].serial) && atomic_load(&g_mp_trims) == mp_trims0 + 1 && g_sweep_last == g_tu_now);
     // Advance past PKG_IDLE_DS with no new OS event while g_mp_cur remains 2: sustained sweep evicts texture 0 and credits pressure counters
     g_tu_now += PKG_IDLE_DS;
-    g_treg[ID0 + 1].used = g_tu_now; { NvPkg *p = tex_get(t[1].serial); if (p) p->used_tu = g_tu_now; }
+    g_treg_hot[ID0 + 1].used = g_tu_now; { NvPkg *p = tex_get(t[1].serial); if (p) p->used_tu = g_tu_now; }
     was_n = g_evict_n; mp_trims0 = atomic_load(&g_mp_trims); mp_freed0 = atomic_load(&g_mp_freed);
     mtl_sub_begin(); finish();
     CHECK("sustained pressure sweep evicts newly idle texture without another event", g_evict_n == was_n + 1 && tex_get(t[0].serial) == nil);
@@ -123,7 +123,7 @@ int main(void) { @autoreleasepool {
     os_unfair_lock_lock(&g_rmu); seen_stamp_used(g_tu_now, 1); os_unfair_lock_unlock(&g_rmu);
     mem_pressure_event(0);
     g_tu_now += PKG_IDLE_DS + PKG_SWEEP_DS;
-    g_treg[ID0 + 1].used = g_tu_now; { NvPkg *p = tex_get(t[1].serial); if (p) p->used_tu = g_tu_now; }
+    g_treg_hot[ID0 + 1].used = g_tu_now; { NvPkg *p = tex_get(t[1].serial); if (p) p->used_tu = g_tu_now; }
     was_n = g_evict_n; mtl_sub_begin(); finish();
     CHECK("return to normal stops sustained pressure sweep", g_evict_n == was_n && tex_get(t[0].serial));
     pthread_mutex_lock(&g_smu); char why[256] = ""; int ok = own_check_locked(why, sizeof why); pthread_mutex_unlock(&g_smu);
@@ -136,7 +136,7 @@ int main(void) { @autoreleasepool {
     g_tu_now += 100;
     for (int i = 0; i < NT; i++) {
         uint32_t ts = i == 0 ? g_tu_now - 90 : (i == 1 ? g_tu_now - 50 : g_tu_now);
-        g_treg[ID0 + i].used = ts; NvPkg *p = tex_get(t[i].serial); if (p) p->used_tu = ts;
+        g_treg_hot[ID0 + i].used = ts; NvPkg *p = tex_get(t[i].serial); if (p) p->used_tu = ts;
     }
     unsigned b_n = 0; uint64_t b_bytes = pkg_evict_idle_budget(&b_n, 80, 1);
     CHECK("budgeted oldest-first evicts only the oldest eligible pkg", b_n == 1 && b_bytes > 0 && tex_get(t[0].serial) == nil && tex_get(t[1].serial) != nil);
@@ -153,8 +153,8 @@ int main(void) { @autoreleasepool {
         CHECK("<= 64 KB packaged texture uses MTLHeapTypeAutomatic heap and registers only heap", sm_eid && sm_eid != dummy && [sm_pk isKindOfClass:[NvPkg class]] && sm_pk->tex.heap && sm_pk->tex.heap.type == MTLHeapTypeAutomatic && resident(sm_pk->tex.heap) && !resident(sm_pk->tex));
         os_unfair_lock_lock(&g_rmu); seen_stamp_used(g_tu_now, 1); os_unfair_lock_unlock(&g_rmu);
         g_tu_now += PKG_IDLE_DS + 10;
-        for (int i = 0; i < NT; i++) { g_treg[ID0 + i].used = g_tu_now; NvPkg *p = tex_get(t[i].serial); if (p) p->used_tu = g_tu_now; }
-        g_treg[ID0 + NT].used = g_tu_now - PKG_IDLE_DS - 5; sm_pk->used_tu = g_treg[ID0 + NT].used;
+        for (int i = 0; i < NT; i++) { g_treg_hot[ID0 + i].used = g_tu_now; NvPkg *p = tex_get(t[i].serial); if (p) p->used_tu = g_tu_now; }
+        g_treg_hot[ID0 + NT].used = g_tu_now - PKG_IDLE_DS - 5; sm_pk->used_tu = g_treg_hot[ID0 + NT].used;
         sm_pk = nil;
         os_unfair_lock_lock(&g_rh_lk); unsigned rh_before = g_rh_n; os_unfair_lock_unlock(&g_rh_lk);
         was_n = g_evict_n; atomic_store(&g_mp_want, 2); mtl_sub_begin(); finish();
@@ -180,9 +180,9 @@ int main(void) { @autoreleasepool {
         CHECK("pool_seen_scan clears consumed g_seen_buf bit", (seen_word_after_scan & (1u << (ID0 % 32))) == 0);
         g_tu_now += PKG_IDLE_DS + 20;
         uint32_t stale_ts = g_tu_now - PKG_IDLE_DS - 10;
-        g_treg[ID0].used = stale_ts;
+        g_treg_hot[ID0].used = stale_ts;
         { NvPkg *p = tex_get(t[0].serial); if (p) p->used_tu = stale_ts; }
-        g_treg[ID0 + 1].used = g_tu_now;
+        g_treg_hot[ID0 + 1].used = g_tu_now;
         { NvPkg *p = tex_get(t[1].serial); if (p) p->used_tu = g_tu_now; }
         // Build htab_gpu, then reuse it across a second submission (cache hit path)
         for (int pass_i = 0; pass_i < 2; pass_i++) {
@@ -195,7 +195,7 @@ int main(void) { @autoreleasepool {
             finish();
         }
         S.ubo[0][0] = (p_bind_buf){0};
-        CHECK("htab_gpu build and reuse do not stamp idle NvPkg as used", g_treg[ID0].used == stale_ts && ((NvPkg *)tex_get(t[0].serial))->used_tu == stale_ts);
+        CHECK("htab_gpu build and reuse do not stamp idle NvPkg as used", g_treg_hot[ID0].used == stale_ts && ((NvPkg *)tex_get(t[0].serial))->used_tu == stale_ts);
         unsigned h_ev = 0;
         uint64_t h_bytes = pkg_evict_idle_budget(&h_ev, PKG_IDLE_DS, 0);
         CHECK("idle NvPkg referenced only in UBO handle table is evicted", h_ev >= 1 && h_bytes > 0 && tex_get(t[0].serial) == nil);
@@ -216,8 +216,8 @@ int main(void) { @autoreleasepool {
         // Before completion (simulate in-flight stored_fence > g_done): must NOT evict
         g_tu_now += PKG_IDLE_DS + 20;
         uint32_t old_ts = g_tu_now - PKG_IDLE_DS - 10;
-        g_treg[ID0].used = old_ts; pk0->used_tu = old_ts;
-        g_treg[ID0 + 1].used = g_tu_now; { NvPkg *p1 = tex_get(t[1].serial); if (p1) p1->used_tu = g_tu_now; }
+        g_treg_hot[ID0].used = old_ts; pk0->used_tu = old_ts;
+        g_treg_hot[ID0 + 1].used = g_tu_now; { NvPkg *p1 = tex_get(t[1].serial); if (p1) p1->used_tu = g_tu_now; }
         unsigned n_inflight = 0; uint64_t b_inflight = pkg_evict_idle_budget(&n_inflight, PKG_IDLE_DS, 0);
         CHECK("in-flight gsb_swz NvPkg is not evicted before stored_fence completes", n_inflight == 0 && b_inflight == 0 && tex_get(t[0].serial) != nil);
         finish();
@@ -265,7 +265,7 @@ int main(void) { @autoreleasepool {
         CHECK("pkg_upload_ of has_layout NvPkg clears stale sub-16 KB gws_span", !gws_owned((uintptr_t)sub.mem, (uintptr_t)sub.mem + sub.L.size));
         g_tu_now += PKG_IDLE_DS + 20;
         uint32_t old_sub = g_tu_now - PKG_IDLE_DS - 10;
-        g_treg[ID0 + NT + 1].used = old_sub; ((NvPkg *)tex_get(sub.serial))->used_tu = old_sub;
+        g_treg_hot[ID0 + NT + 1].used = old_sub; ((NvPkg *)tex_get(sub.serial))->used_tu = old_sub;
         unsigned n_sub = 0;
         CHECK("reused sub-16 KB NvPkg is evictable", pkg_evict_idle_budget(&n_sub, PKG_IDLE_DS, 0) > 0 && n_sub >= 1 && tex_get(sub.serial) == nil);
         mtl_reg_tex(ID0 + NT + 1, NULL, NULL); mtl_tex_release(&sub);
@@ -325,8 +325,8 @@ int main(void) { @autoreleasepool {
         // Set ages for progressive ws_guard: t[0] and if_tex are only 20 ds old (would NOT be evicted at 150/80/40 ds, WILL be evicted at 10/0 ds!)
         g_tu_now += 20;
         uint32_t age20 = g_tu_now - 20;
-        g_treg[ID0].used = age20; { NvPkg *p0 = tex_get(t[0].serial); if (p0) p0->used_tu = age20; }
-        g_treg[ID0 + 1].used = g_tu_now; { NvPkg *p1 = tex_get(t[1].serial); if (p1) p1->used_tu = g_tu_now; }
+        g_treg_hot[ID0].used = age20; { NvPkg *p0 = tex_get(t[0].serial); if (p0) p0->used_tu = age20; }
+        g_treg_hot[ID0 + 1].used = g_tu_now; { NvPkg *p1 = tex_get(t[1].serial); if (p1) p1->used_tu = g_tu_now; }
         init_fill_stamp(mt_if, age20, 0);
         mt_if = nil; mt_rta = nil; mt_rtb = nil;
 

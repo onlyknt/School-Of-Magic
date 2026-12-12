@@ -206,7 +206,7 @@ int main(void) { @autoreleasepool {
         const uint32_t F = 0xff336699, G = 0xffaa5511;
         os_unfair_lock_lock(&g_rmu);
         id<MTLTexture> t0 = (__bridge id<MTLTexture>)tex_fast(1);
-        int vp = g_treg[1].view_pkg;
+        int vp = g_treg_hot[1].view_pkg;
         os_unfair_lock_unlock(&g_rmu);
         CHECK(vp && t0 != nil, "sparse texture ID sets view_pkg");
         next_sub();
@@ -323,8 +323,8 @@ int main(void) { @autoreleasepool {
         mtl_sub_begin();   // treg_sparse_notes notes the linear texture's serial, not the block-linear one
         os_unfair_lock_lock(&g_rmu);
         uint64_t ep = treg_ep();
-        int lin_invalid = g_treg[6].view_ser != ep;
-        int bl_valid = g_treg[7].view_ser == ep;
+        int lin_invalid = g_treg_hot[6].view_ser != ep;
+        int bl_valid = g_treg_hot[7].view_ser == ep;
         os_unfair_lock_unlock(&g_rmu);
         CHECK(lin_invalid && bl_valid, "run merge invalidates only the buffer-backed linear texture, not the block-linear texture");
         pool_gpu(0, MTLTextureType2D, NVN_DPF_FLOAT, 0, &table);
@@ -371,7 +371,7 @@ int main(void) { @autoreleasepool {
         mtl_sub_begin();
         os_unfair_lock_lock(&g_rmu);
         uint64_t ep2 = treg_ep();
-        int tb_invalid = g_treg[8].view_ser != ep2;
+        int tb_invalid = g_treg_hot[8].view_ser != ep2;
         void *bv_new = tex_fast(8);
         os_unfair_lock_unlock(&g_rmu);
         id<MTLTexture> bt_new = (__bridge id<MTLTexture>)bv_new;

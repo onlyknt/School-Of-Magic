@@ -116,7 +116,7 @@ int main(void) { @autoreleasepool {
       log = log_new();
       CHECK("the first 20, then every 100th: 18 more lines in the next 98, the 100th among them", count(log, "[RED] slow residency commit:") == 19 && strstr(log, "(#20)") && !strstr(log, "(#21)") && strstr(log, "(#100)")); }
     // A slow queue commit: an upload batch's, committed on this thread (no encode thread)
-    { up_begin(); up_flush(); up_wait_zero(&g_up_pending, WS_DIAG); log = log_new();
+    { size_t off; up_begin(); up_alloc(4096, &off); up_flush(); up_wait_zero(&g_up_pending, WS_DIAG); log = log_new();   // filled batch: an empty flush is discarded (Wave 9) and commits nothing
       CHECK("a slow queue commit's line, with its site", count(log, "[RED] slow queue commit:") == 1 && strstr(log, "at rec_commit_upload (upload batch) on thread")); }
     g_slow_commit_ns = 100000000ull;
     log_new();
@@ -137,6 +137,7 @@ int main(void) { @autoreleasepool {
     }
     up_begin();
     unsigned empty_slot = g_up_cur_slot;
+    { size_t eoff; up_alloc(4096, &eoff); }   // filled (retained slot block, no staging to retire), so the batch commits and pends
     up_flush();
     CHECK("both batches are pending", atomic_load(&g_up_pending) == 2);
     dispatch_semaphore_t release = dispatch_semaphore_create(0), done = hold_lock(release);
@@ -145,14 +146,16 @@ int main(void) { @autoreleasepool {
     CHECK("the staging batch reached its feedback handler", atomic_load(&g_upload_gpu_ns) > gpu_ns);
     CHECK("the feedback queue runs on while the residency lock is held", feedback_runs());
     CHECK("the batch with no staging completed on the feedback queue", !atomic_load(&g_up_alloc_busy[empty_slot]));
+    for (int i = 0; i < 200 && atomic_load(&g_up_alloc_busy[staging_slot]); i++) usleep(10000);
     @autoreleasepool {
-        CHECK("the staging batch holds its slot and stays pending until retirement",
-              weak_staging != nil && atomic_load(&g_up_alloc_busy[staging_slot]) && atomic_load(&g_up_pending) == 1);
+        CHECK("the staging batch freed its slot at feedback; retirement waits for the commit lock (Wave 7 decoupling)",
+              weak_staging != nil && !atomic_load(&g_up_alloc_busy[staging_slot]) && atomic_load(&g_up_pending) == 0);
     }
     dispatch_semaphore_signal(release);
     CHECK("the commit lock was released", wait_signal(done));
     up_wait_zero(&g_up_pending, WS_DIAG);
-    CHECK("the worker retires staging before freeing the slot", weak_staging == nil && !atomic_load(&g_up_alloc_busy[staging_slot]));
+    for (int i = 0; i < 200 && weak_staging != nil; i++) usleep(10000);
+    CHECK("the worker retires staging after freeing the slot", weak_staging == nil && !atomic_load(&g_up_alloc_busy[staging_slot]));
     log_new();
     {   // Buffer-backed textures and <= 64 KB automatic-heap textures: never added to g_res_objects individually, DM_RES_CHECK=1 passes
         id<MTLBuffer> backing = buf(64u << 10);

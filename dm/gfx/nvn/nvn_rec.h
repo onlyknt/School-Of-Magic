@@ -97,9 +97,22 @@ enum {
     RO_NOTE,   // a[0] an _Atomic uint64_t, a[1] a value: the encode thread has made every call before this one (rec_note_wait)
 };
 typedef struct { uint32_t op, nobj; uint64_t a[15]; } rec_t;   // the first nobj slots hold retained objects (0 for nil), released once the call is made
+_Static_assert(sizeof(rec_t) == 128, "rec_t must equal one 128 B A18 Pro LL cache line");
 // 2,048 records per block (was 256): each publish wakes the encode thread with a syscall when it sleeps between blocks; a commit still publishes immediately
 enum { REC_BLK = 2048 };
-typedef struct rec_blk { struct rec_blk *next; int n; rec_t r[REC_BLK]; } rec_blk;
+// Wave 13B: r[REC_BLK] at offset 0 and 128 B-aligned blocks, so every 128 B rec_t sits on one LL
+// cache line (two 64 B L1D lines) instead of straddling two lines offset by the old header.
+typedef struct rec_blk {
+    rec_t r[REC_BLK];
+    struct rec_blk *next;
+    int n;
+} rec_blk;
+_Static_assert(offsetof(rec_blk, r) == 0, "rec_blk.r must start at offset 0");
+static rec_blk *rec_blk_alloc(void) {
+    void *p = NULL;
+    if (posix_memalign(&p, 128, sizeof(rec_blk)) || !p) MDIE("deferred encoding: out of memory");
+    rec_blk *b = (rec_blk *)p; b->next = NULL; b->n = 0; return b;
+}
 
 // On by default on iOS and macOS: Breath of the Wild on an iPhone 17 Pro Max (handheld, the Great Plateau) took about 8 ms of submit thread per frame without it and 3.3–4.5 ms with it;
 // Need for Speed: Hot Pursuit Remastered on the Mac dropped from 18.1 to 16.7 ms, and Donkey Kong Bananza's heavy checkpoint save on M1 Max went from 49.85 to 56.75 fps
@@ -111,9 +124,12 @@ static inline int rec_on(void) {
     if (g_rec) MLOG("Metal encoding runs on its own thread (DM_NVN_ENC_THREAD=0 turns it off)");
     return g_rec;
 }
-static pthread_mutex_t g_rb_mu = PTHREAD_MUTEX_INITIALIZER;
+// Wave 13B: submit-thread-only g_rb_cur on its own 128 B granule, away from the encode thread's
+// g_rb_mu/g_rb_head/g_rb_busy churn, so rec_put's hot pointer never bounces across clusters.
+static _Alignas(128) rec_blk *g_rb_cur;
+static _Alignas(128) pthread_mutex_t g_rb_mu = PTHREAD_MUTEX_INITIALIZER;
 static pthread_cond_t g_rb_work = PTHREAD_COND_INITIALIZER, g_rb_idle = PTHREAD_COND_INITIALIZER;
-static rec_blk *g_rb_cur, *g_rb_head, *g_rb_tail, *g_rb_free;   // the submit thread's open block; blocks waiting for the encode thread; empty blocks
+static rec_blk *g_rb_head, *g_rb_tail, *g_rb_free;              // blocks waiting for the encode thread; empty blocks
 static int g_rb_busy, g_rb_started, g_rb_sleeping;              // the encode thread is working through a block; the thread exists; it waits for work
 
 static inline uint64_t rec_obj(__unsafe_unretained id o) { return o ? (uint64_t)(uintptr_t)CFBridgingRetain(o) : 0; }
@@ -154,8 +170,9 @@ static id g_rx_held_cb[RX_PEND_MAX]; static DmCommitFB *g_rx_fb[RX_PEND_MAX]; st
 static int g_rx_after, g_rx_want_stamp, g_rx_cb_work;   // the last record was a held submission-end commit (or its signal or note); the next boundary stamp is the last held CB's end; current g_rx_cb encoded GPU work
 static uint64_t g_rx_ubc;   // the newest uniform shadow the held submissions read (ubc_wait at the commit)
 static struct { uint64_t v; _Atomic uint64_t *p; } g_rx_post[2 * RX_PEND_MAX + 4]; static id g_rx_post_ev[2 * RX_PEND_MAX + 4]; static int g_rx_npost;   // the signals (an event) and notes that followed held commits: made after the real one, in order
-static _Atomic int g_rx_fly, g_rx_held, g_rx_drain, g_rx_busy_hold;   // main command buffers committed and not reported back (DM_NVN_SUB_IDLE_FB); commits are held (rec_drain waits for them); rec_drain callers waiting; tests: synthetic in-flight commits
-static id<MTLSharedEvent> g_rx_ev; static _Atomic uint64_t g_rx_seq, g_rx_need_fence, g_rx_queued;   // signalled with ++g_rx_seq after every commit on g_q4 (rx_mark_locked); highest fence a blocking waiter needs committed (rec_wake_for_fence); RO_COMMIT buffers queued on the encode thread and not yet committed to g_q4
+static _Alignas(128) _Atomic int g_rx_fly, g_rx_held, g_rx_drain, g_rx_busy_hold;   // main command buffers committed and not reported back (DM_NVN_SUB_IDLE_FB); commits are held (rec_drain waits for them); rec_drain callers waiting; tests: synthetic in-flight commits
+static _Alignas(128) id<MTLSharedEvent> g_rx_ev; static _Atomic uint64_t g_rx_seq, g_rx_need_fence;   // signalled with ++g_rx_seq after every commit on g_q4 (rx_mark_locked); highest fence a blocking waiter needs committed (rec_wake_for_fence)
+static _Alignas(128) _Atomic uint64_t g_rx_queued;              // RO_COMMIT buffers queued on the encode thread and not yet committed to g_q4 (submit thread stores, encode thread decrements)
 static uint64_t g_rx_merged, g_rx_cbs; static int g_rx_last_nb;   // submissions / segments held and committed with a later one; commit calls of main command buffers; command buffers in the last one
 static int sw_mode(const char *name, int dflt); static inline int sw_on(int m);
 static int rx_merge_on(void) {
@@ -259,6 +276,77 @@ static void rx_commit(int cur, DmCommitFB *own, uint64_t ubc) {
     if (g_rx_cbs % 20000 == 0) MLOG("held submissions: %llu commits of main command buffers so far, %llu submissions committed with a later one (DM_NVN_SUB_MERGE)", (unsigned long long)g_rx_cbs, (unsigned long long)g_rx_merged);
 }
 static void rx_flush(void) { if (g_rx_npend) rx_commit(0, nil, 0); }   // the held command buffers go to the queue now
+// Wave 13B: encode-thread-only Metal 4 IMP cache. rec_exec runs tens of thousands of
+// objc_msgSend dispatches per frame on argument tables and encoders; calling the concrete
+// class's IMP directly removes the msgSend lookup + indirect branch on the hottest records.
+// The cache reloads whenever the object's class differs from the cached one, and a nil IMP
+// (selector not found on that class) falls back to standard messaging, so unit-test stand-in
+// classes keep working. Only ever touched on the encode thread (rec_exec).
+typedef void (*rx_imp_void)(id, SEL);
+typedef void (*rx_imp_id)(id, SEL, id);
+typedef void (*rx_imp_id_u64)(id, SEL, id, NSUInteger);
+typedef void (*rx_imp_u64_u64)(id, SEL, uint64_t, NSUInteger);
+typedef void (*rx_imp_rid_u64)(id, SEL, MTLResourceID, NSUInteger);
+typedef void (*rx_imp_bar)(id, SEL, MTLStages, MTLStages, MTL4VisibilityOptions);
+typedef void (*rx_imp_draw)(id, SEL, MTLPrimitiveType, NSUInteger, NSUInteger);
+typedef void (*rx_imp_draw_inst)(id, SEL, MTLPrimitiveType, NSUInteger, NSUInteger, NSUInteger, NSUInteger);
+typedef void (*rx_imp_draw_ind)(id, SEL, MTLPrimitiveType, uint64_t);
+typedef void (*rx_imp_draw_idx)(id, SEL, MTLPrimitiveType, NSUInteger, MTLIndexType, uint64_t, NSUInteger, NSUInteger, NSInteger, NSUInteger);
+typedef void (*rx_imp_draw_idx_ind)(id, SEL, MTLPrimitiveType, MTLIndexType, uint64_t, NSUInteger, uint64_t);
+typedef void (*rx_imp_disp)(id, SEL, MTLSize, MTLSize);
+typedef void (*rx_imp_disp_ind)(id, SEL, uint64_t, MTLSize);
+static inline IMP rx_imp_get(Class cls, SEL sel) { Method m = cls ? class_getInstanceMethod(cls, sel) : NULL; return m ? method_getImplementation(m) : NULL; }
+static struct {
+    Class cls;
+    rx_imp_u64_u64 set_addr; rx_imp_rid_u64 set_tex, set_samp, set_res;
+} g_rx_timp;
+static struct {
+    Class cls;
+    rx_imp_void end_enc; rx_imp_bar bar_q, bar_as, bar_en;
+    rx_imp_id_u64 set_table; rx_imp_id set_pso, set_dss;
+    rx_imp_draw draw; rx_imp_draw_inst draw_inst; rx_imp_draw_ind draw_ind;
+    rx_imp_draw_idx draw_idx; rx_imp_draw_idx_ind draw_idx_ind;
+} g_rx_rimp;
+static struct {
+    Class cls;
+    rx_imp_void end_enc; rx_imp_bar bar_q, bar_as, bar_en;
+    rx_imp_id set_table, set_pso;
+    rx_imp_disp disp; rx_imp_disp_ind disp_ind;
+} g_rx_cimp;
+static void rx_timp_load(id t) {
+    Class c = object_getClass(t); g_rx_timp.cls = c;
+    g_rx_timp.set_addr = (rx_imp_u64_u64)rx_imp_get(c, @selector(setAddress:atIndex:));
+    g_rx_timp.set_tex  = (rx_imp_rid_u64)rx_imp_get(c, @selector(setTexture:atIndex:));
+    g_rx_timp.set_samp = (rx_imp_rid_u64)rx_imp_get(c, @selector(setSamplerState:atIndex:));
+    g_rx_timp.set_res  = (rx_imp_rid_u64)rx_imp_get(c, @selector(setResource:atBufferIndex:));
+}
+static void rx_rimp_load(id e) {
+    Class c = object_getClass(e); g_rx_rimp.cls = c;
+    g_rx_rimp.end_enc      = (rx_imp_void)rx_imp_get(c, @selector(endEncoding));
+    g_rx_rimp.bar_q        = (rx_imp_bar)rx_imp_get(c, @selector(barrierAfterQueueStages:beforeStages:visibilityOptions:));
+    g_rx_rimp.bar_as       = (rx_imp_bar)rx_imp_get(c, @selector(barrierAfterStages:beforeQueueStages:visibilityOptions:));
+    g_rx_rimp.bar_en       = (rx_imp_bar)rx_imp_get(c, @selector(barrierAfterEncoderStages:beforeEncoderStages:visibilityOptions:));
+    g_rx_rimp.set_table    = (rx_imp_id_u64)rx_imp_get(c, @selector(setArgumentTable:atStages:));
+    g_rx_rimp.set_pso      = (rx_imp_id)rx_imp_get(c, @selector(setRenderPipelineState:));
+    g_rx_rimp.set_dss      = (rx_imp_id)rx_imp_get(c, @selector(setDepthStencilState:));
+    g_rx_rimp.draw         = (rx_imp_draw)rx_imp_get(c, @selector(drawPrimitives:vertexStart:vertexCount:));
+    g_rx_rimp.draw_inst    = (rx_imp_draw_inst)rx_imp_get(c, @selector(drawPrimitives:vertexStart:vertexCount:instanceCount:baseInstance:));
+    g_rx_rimp.draw_ind     = (rx_imp_draw_ind)rx_imp_get(c, @selector(drawPrimitives:indirectBuffer:));
+    g_rx_rimp.draw_idx     = (rx_imp_draw_idx)rx_imp_get(c, @selector(drawIndexedPrimitives:indexCount:indexType:indexBuffer:indexBufferLength:instanceCount:baseVertex:baseInstance:));
+    g_rx_rimp.draw_idx_ind = (rx_imp_draw_idx_ind)rx_imp_get(c, @selector(drawIndexedPrimitives:indexType:indexBuffer:indexBufferLength:indirectBuffer:));
+}
+static void rx_cimp_load(id e) {
+    Class c = object_getClass(e); g_rx_cimp.cls = c;
+    g_rx_cimp.end_enc   = (rx_imp_void)rx_imp_get(c, @selector(endEncoding));
+    g_rx_cimp.bar_q     = (rx_imp_bar)rx_imp_get(c, @selector(barrierAfterQueueStages:beforeStages:visibilityOptions:));
+    g_rx_cimp.bar_as    = (rx_imp_bar)rx_imp_get(c, @selector(barrierAfterStages:beforeQueueStages:visibilityOptions:));
+    g_rx_cimp.bar_en    = (rx_imp_bar)rx_imp_get(c, @selector(barrierAfterEncoderStages:beforeEncoderStages:visibilityOptions:));
+    g_rx_cimp.set_table = (rx_imp_id)rx_imp_get(c, @selector(setArgumentTable:));
+    g_rx_cimp.set_pso   = (rx_imp_id)rx_imp_get(c, @selector(setComputePipelineState:));
+    g_rx_cimp.disp      = (rx_imp_disp)rx_imp_get(c, @selector(dispatchThreadgroups:threadsPerThreadgroup:));
+    g_rx_cimp.disp_ind  = (rx_imp_disp_ind)rx_imp_get(c, @selector(dispatchThreadgroupsWithIndirectBuffer:threadsPerThreadgroup:));
+}
+static int g_rx_enc_is_render;   // the open encoder g_rx_enc is a render (1) or compute (0) encoder: which IMP cache its records use
 static void rec_exec(const rec_t *r) {
     const uint64_t *a = r->a; __unsafe_unretained id e = g_rx_enc;
     int after = g_rx_after; if (r->op != RO_SIGNAL && r->op != RO_NOTE) g_rx_after = 0;
@@ -278,29 +366,40 @@ static void rec_exec(const rec_t *r) {
             break; }
         rx_commit(1, fb, a[2]);
         break; }
-    case RO_COMMIT_REAL: {   // a whole command buffer, after everything recorded before it; a[2] is the commit site
+    case RO_COMMIT_REAL: {   // a whole command buffer, after everything recorded before it; a[2] is the commit site, a[3] the upload slot + 1 (0: not an upload batch)
         rx_flush();
         id<MTL4CommandBuffer> buffers[] = {rec_id(a[1])}; MTL4CommitOptions *o = rec_id(a[0]);
         pthread_mutex_lock(&g_res_commit_mu);   // apart from the residency set's commit, as the present snapshot's queue commit (nvn_mtl.m res_commit)
         uint64_t elapsed = q4_commit_elapsed(buffers, 1, o);
         rx_mark_locked(); pthread_mutex_unlock(&g_res_commit_mu);
+        if (a[3] && a[3] <= UP_ALLOC_SLOTS) atomic_store_explicit(&g_up_slot_mtlcommit_ns[a[3] - 1], clock_gettime_nsec_np(CLOCK_MONOTONIC), memory_order_relaxed);
         q4_commit_slow(elapsed, (const char *)(uintptr_t)a[2]);
         break; }
     case RO_SIGNAL:
         if (after && g_rx_npend && g_rx_npost < (int)(sizeof g_rx_post / sizeof *g_rx_post)) { g_rx_post_ev[g_rx_npost] = rec_id(a[0]); g_rx_post[g_rx_npost].v = a[1]; g_rx_post[g_rx_npost++].p = NULL; g_rx_after = 1; break; }   // its command buffer is not committed yet
         rx_flush(); [g_q4 signalEvent:rec_id(a[0]) value:a[1]]; break;
     case RO_Q_BLOCK: rx_flush(); ((void (^)(void))rec_id(a[0]))(); break;
-    case RO_RE_BEGIN: g_rx_cb_work = 1; g_rx_enc = [(id<MTL4CommandBuffer>)g_rx_cb renderCommandEncoderWithDescriptor:rec_id(a[0])]; break;
-    case RO_CE_BEGIN: g_rx_cb_work = 1; g_rx_enc = [(id<MTL4CommandBuffer>)g_rx_cb computeCommandEncoder]; break;
-    case RO_END: [(id<MTL4CommandEncoder>)e endEncoding]; g_rx_enc = nil; g_rx_want_stamp = 0;
+    case RO_RE_BEGIN: g_rx_cb_work = 1; g_rx_enc_is_render = 1; g_rx_enc = [(id<MTL4CommandBuffer>)g_rx_cb renderCommandEncoderWithDescriptor:rec_id(a[0])];
+        if (__builtin_expect(g_rx_enc && object_getClass(g_rx_enc) != g_rx_rimp.cls, 0)) rx_rimp_load(g_rx_enc); break;
+    case RO_CE_BEGIN: g_rx_cb_work = 1; g_rx_enc_is_render = 0; g_rx_enc = [(id<MTL4CommandBuffer>)g_rx_cb computeCommandEncoder];
+        if (__builtin_expect(g_rx_enc && object_getClass(g_rx_enc) != g_rx_cimp.cls, 0)) rx_cimp_load(g_rx_enc); break;
+    case RO_END: { rx_imp_void fn = g_rx_enc_is_render ? g_rx_rimp.end_enc : g_rx_cimp.end_enc;
+        if (__builtin_expect(e && fn != NULL, 1)) fn(e, @selector(endEncoding)); else [(id<MTL4CommandEncoder>)e endEncoding]; }
+        g_rx_enc = nil; g_rx_want_stamp = 0;
         if (g_rx_npend && (atomic_load(&g_rx_drain) || rx_inflight() < rx_hold_limit())) rx_flush();   // the GPU has room (or rec_drain waits): the held ones go to it
         break;
-    case RO_BAR_QUEUE: [(id<MTL4CommandEncoder>)e barrierAfterQueueStages:a[0] beforeStages:a[1] visibilityOptions:a[2]]; break;
-    case RO_BAR_AFTER_STAGES: [(id<MTL4CommandEncoder>)e barrierAfterStages:a[0] beforeQueueStages:a[1] visibilityOptions:a[2]]; break;
-    case RO_BAR_ENCODER: [(id<MTL4CommandEncoder>)e barrierAfterEncoderStages:a[0] beforeEncoderStages:a[1] visibilityOptions:a[2]]; break;
-    case RO_R_TABLE: [(id<MTL4RenderCommandEncoder>)e setArgumentTable:rec_id(a[0]) atStages:a[1]]; break;
-    case RO_R_PSO: [(id<MTL4RenderCommandEncoder>)e setRenderPipelineState:rec_id(a[0])]; break;
-    case RO_R_DSS: [(id<MTL4RenderCommandEncoder>)e setDepthStencilState:rec_id(a[0])]; break;
+    case RO_BAR_QUEUE: { rx_imp_bar fn = g_rx_enc_is_render ? g_rx_rimp.bar_q : g_rx_cimp.bar_q;
+        if (__builtin_expect(e && fn != NULL, 1)) fn(e, @selector(barrierAfterQueueStages:beforeStages:visibilityOptions:), a[0], a[1], a[2]);
+        else [(id<MTL4CommandEncoder>)e barrierAfterQueueStages:a[0] beforeStages:a[1] visibilityOptions:a[2]]; break; }
+    case RO_BAR_AFTER_STAGES: { rx_imp_bar fn = g_rx_enc_is_render ? g_rx_rimp.bar_as : g_rx_cimp.bar_as;
+        if (__builtin_expect(e && fn != NULL, 1)) fn(e, @selector(barrierAfterStages:beforeQueueStages:visibilityOptions:), a[0], a[1], a[2]);
+        else [(id<MTL4CommandEncoder>)e barrierAfterStages:a[0] beforeQueueStages:a[1] visibilityOptions:a[2]]; break; }
+    case RO_BAR_ENCODER: { rx_imp_bar fn = g_rx_enc_is_render ? g_rx_rimp.bar_en : g_rx_cimp.bar_en;
+        if (__builtin_expect(e && fn != NULL, 1)) fn(e, @selector(barrierAfterEncoderStages:beforeEncoderStages:visibilityOptions:), a[0], a[1], a[2]);
+        else [(id<MTL4CommandEncoder>)e barrierAfterEncoderStages:a[0] beforeEncoderStages:a[1] visibilityOptions:a[2]]; break; }
+    case RO_R_TABLE: if (__builtin_expect(e && g_rx_rimp.set_table != NULL, 1)) g_rx_rimp.set_table(e, @selector(setArgumentTable:atStages:), rec_id(a[0]), a[1]); else [(id<MTL4RenderCommandEncoder>)e setArgumentTable:rec_id(a[0]) atStages:a[1]]; break;
+    case RO_R_PSO:   if (__builtin_expect(e && g_rx_rimp.set_pso   != NULL, 1)) g_rx_rimp.set_pso(e, @selector(setRenderPipelineState:), rec_id(a[0])); else [(id<MTL4RenderCommandEncoder>)e setRenderPipelineState:rec_id(a[0])]; break;
+    case RO_R_DSS:   if (__builtin_expect(e && g_rx_rimp.set_dss   != NULL, 1)) g_rx_rimp.set_dss(e, @selector(setDepthStencilState:), rec_id(a[0])); else [(id<MTL4RenderCommandEncoder>)e setDepthStencilState:rec_id(a[0])]; break;
     case RO_R_VIEWPORT: { MTLViewport v; memcpy(&v, a, sizeof v); [(id<MTL4RenderCommandEncoder>)e setViewport:v]; break; }
     case RO_R_SCISSOR: { MTLScissorRect s; memcpy(&s, a, sizeof s); [(id<MTL4RenderCommandEncoder>)e setScissorRect:s]; break; }
     case RO_R_CULL: [(id<MTL4RenderCommandEncoder>)e setCullMode:a[0]]; break;
@@ -314,20 +413,20 @@ static void rec_exec(const rec_t *r) {
     case RO_R_VIS: [(id<MTL4RenderCommandEncoder>)e setVisibilityResultMode:a[0] offset:a[1]]; break;
     case RO_R_AMP: { MTLVertexAmplificationViewMapping m = {(uint32_t)a[1], (uint32_t)a[2]}; [(id<MTL4RenderCommandEncoder>)e setVertexAmplificationCount:a[0] viewMappings:a[0] ? &m : NULL]; break; }   // count 0 or 1 (slice-merged passes)
     case RO_R_CMAP: [(id<MTL4RenderCommandEncoder>)e setColorAttachmentMap:(__bridge MTLLogicalToPhysicalColorAttachmentMap *)(void *)(uintptr_t)a[0]]; break;   // one of nvn_mtl.m's g_fsp_map, kept for the process (face-split draws)
-    case RO_R_DRAW: [(id<MTL4RenderCommandEncoder>)e drawPrimitives:a[0] vertexStart:a[1] vertexCount:a[2]]; break;
-    case RO_R_DRAW_INST: [(id<MTL4RenderCommandEncoder>)e drawPrimitives:a[0] vertexStart:a[1] vertexCount:a[2] instanceCount:a[3] baseInstance:a[4]]; break;
-    case RO_R_DRAW_IND: [(id<MTL4RenderCommandEncoder>)e drawPrimitives:a[0] indirectBuffer:a[1]]; break;
-    case RO_R_DRAW_IDX: [(id<MTL4RenderCommandEncoder>)e drawIndexedPrimitives:a[0] indexCount:a[1] indexType:a[2] indexBuffer:a[3] indexBufferLength:a[4] instanceCount:a[5] baseVertex:(NSInteger)a[6] baseInstance:a[7]]; break;
-    case RO_R_DRAW_IDX_IND: [(id<MTL4RenderCommandEncoder>)e drawIndexedPrimitives:a[0] indexType:a[1] indexBuffer:a[2] indexBufferLength:a[3] indirectBuffer:a[4]]; break;
+    case RO_R_DRAW:         if (__builtin_expect(e && g_rx_rimp.draw         != NULL, 1)) g_rx_rimp.draw(e, @selector(drawPrimitives:vertexStart:vertexCount:), a[0], a[1], a[2]); else [(id<MTL4RenderCommandEncoder>)e drawPrimitives:a[0] vertexStart:a[1] vertexCount:a[2]]; break;
+    case RO_R_DRAW_INST:    if (__builtin_expect(e && g_rx_rimp.draw_inst    != NULL, 1)) g_rx_rimp.draw_inst(e, @selector(drawPrimitives:vertexStart:vertexCount:instanceCount:baseInstance:), a[0], a[1], a[2], a[3], a[4]); else [(id<MTL4RenderCommandEncoder>)e drawPrimitives:a[0] vertexStart:a[1] vertexCount:a[2] instanceCount:a[3] baseInstance:a[4]]; break;
+    case RO_R_DRAW_IND:     if (__builtin_expect(e && g_rx_rimp.draw_ind     != NULL, 1)) g_rx_rimp.draw_ind(e, @selector(drawPrimitives:indirectBuffer:), a[0], a[1]); else [(id<MTL4RenderCommandEncoder>)e drawPrimitives:a[0] indirectBuffer:a[1]]; break;
+    case RO_R_DRAW_IDX:     if (__builtin_expect(e && g_rx_rimp.draw_idx     != NULL, 1)) g_rx_rimp.draw_idx(e, @selector(drawIndexedPrimitives:indexCount:indexType:indexBuffer:indexBufferLength:instanceCount:baseVertex:baseInstance:), a[0], a[1], a[2], a[3], a[4], a[5], (NSInteger)a[6], a[7]); else [(id<MTL4RenderCommandEncoder>)e drawIndexedPrimitives:a[0] indexCount:a[1] indexType:a[2] indexBuffer:a[3] indexBufferLength:a[4] instanceCount:a[5] baseVertex:(NSInteger)a[6] baseInstance:a[7]]; break;
+    case RO_R_DRAW_IDX_IND: if (__builtin_expect(e && g_rx_rimp.draw_idx_ind != NULL, 1)) g_rx_rimp.draw_idx_ind(e, @selector(drawIndexedPrimitives:indexType:indexBuffer:indexBufferLength:indirectBuffer:), a[0], a[1], a[2], a[3], a[4]); else [(id<MTL4RenderCommandEncoder>)e drawIndexedPrimitives:a[0] indexType:a[1] indexBuffer:a[2] indexBufferLength:a[3] indirectBuffer:a[4]]; break;
     case RO_R_MESH: [(id<MTL4RenderCommandEncoder>)e drawMeshThreadgroups:MTLSizeMake(a[0], 1, 1) threadsPerObjectThreadgroup:MTLSizeMake(a[2] ? a[2] : 1, 1, 1) threadsPerMeshThreadgroup:MTLSizeMake(a[1], 1, 1)]; break;
     case RO_R_MESH_IND: [(id<MTL4RenderCommandEncoder>)e drawMeshThreadgroupsWithIndirectBuffer:a[0] threadsPerObjectThreadgroup:MTLSizeMake(a[2] ? a[2] : 1, 1, 1) threadsPerMeshThreadgroup:MTLSizeMake(a[1], 1, 1)]; break;   // PR #1312's indirect task / mesh draws: the encode thread (iOS) aborted on the selector
     case RO_R_STORE_C: [(id<MTL4RenderCommandEncoder>)e setColorStoreAction:a[0] atIndex:a[1]]; break;
     case RO_R_STORE_D: [(id<MTL4RenderCommandEncoder>)e setDepthStoreAction:a[0]]; break;
     case RO_R_STORE_S: [(id<MTL4RenderCommandEncoder>)e setStencilStoreAction:a[0]]; break;
-    case RO_C_TABLE: [(id<MTL4ComputeCommandEncoder>)e setArgumentTable:rec_id(a[0])]; break;
-    case RO_C_PSO: [(id<MTL4ComputeCommandEncoder>)e setComputePipelineState:rec_id(a[0])]; break;
-    case RO_C_DISPATCH: [(id<MTL4ComputeCommandEncoder>)e dispatchThreadgroups:MTLSizeMake(a[0], a[1], a[2]) threadsPerThreadgroup:MTLSizeMake(a[3], a[4], a[5])]; break;
-    case RO_C_DISPATCH_IND: [(id<MTL4ComputeCommandEncoder>)e dispatchThreadgroupsWithIndirectBuffer:a[0] threadsPerThreadgroup:MTLSizeMake(a[1], a[2], a[3])]; break;
+    case RO_C_TABLE:        if (__builtin_expect(e && g_rx_cimp.set_table != NULL, 1)) g_rx_cimp.set_table(e, @selector(setArgumentTable:), rec_id(a[0])); else [(id<MTL4ComputeCommandEncoder>)e setArgumentTable:rec_id(a[0])]; break;
+    case RO_C_PSO:          if (__builtin_expect(e && g_rx_cimp.set_pso   != NULL, 1)) g_rx_cimp.set_pso(e, @selector(setComputePipelineState:), rec_id(a[0])); else [(id<MTL4ComputeCommandEncoder>)e setComputePipelineState:rec_id(a[0])]; break;
+    case RO_C_DISPATCH:     if (__builtin_expect(e && g_rx_cimp.disp      != NULL, 1)) g_rx_cimp.disp(e, @selector(dispatchThreadgroups:threadsPerThreadgroup:), MTLSizeMake(a[0], a[1], a[2]), MTLSizeMake(a[3], a[4], a[5])); else [(id<MTL4ComputeCommandEncoder>)e dispatchThreadgroups:MTLSizeMake(a[0], a[1], a[2]) threadsPerThreadgroup:MTLSizeMake(a[3], a[4], a[5])]; break;
+    case RO_C_DISPATCH_IND: if (__builtin_expect(e && g_rx_cimp.disp_ind  != NULL, 1)) g_rx_cimp.disp_ind(e, @selector(dispatchThreadgroupsWithIndirectBuffer:threadsPerThreadgroup:), a[0], MTLSizeMake(a[1], a[2], a[3])); else [(id<MTL4ComputeCommandEncoder>)e dispatchThreadgroupsWithIndirectBuffer:a[0] threadsPerThreadgroup:MTLSizeMake(a[1], a[2], a[3])]; break;
     case RO_C_COPY_BB: [(id<MTL4ComputeCommandEncoder>)e copyFromBuffer:rec_id(a[0]) sourceOffset:a[2] toBuffer:rec_id(a[1]) destinationOffset:a[3] size:a[4]]; break;
     case RO_C_COPY_BT: [(id<MTL4ComputeCommandEncoder>)e copyFromBuffer:rec_id(a[0]) sourceOffset:a[2] sourceBytesPerRow:a[3] sourceBytesPerImage:a[4] sourceSize:MTLSizeMake(a[5], a[6], a[7])
                            toTexture:rec_id(a[1]) destinationSlice:a[8] destinationLevel:a[9] destinationOrigin:MTLOriginMake(a[10], a[11], a[12])]; break;
@@ -345,10 +444,14 @@ static void rec_exec(const rec_t *r) {
     case RO_C_AS_REFIT: [(id<MTL4ComputeCommandEncoder>)e refitAccelerationStructure:rec_id(a[0]) descriptor:rec_id(a[1]) destination:rec_id(a[2]) scratchBuffer:(MTL4BufferRange){a[3],a[4]}]; break;
     case RO_C_AS_COPY: if(a[2])[(id<MTL4ComputeCommandEncoder>)e copyAndCompactAccelerationStructure:rec_id(a[0]) toAccelerationStructure:rec_id(a[1])];else[(id<MTL4ComputeCommandEncoder>)e copyAccelerationStructure:rec_id(a[0]) toAccelerationStructure:rec_id(a[1])]; break;
     case RO_C_AS_SIZE: [(id<MTL4ComputeCommandEncoder>)e writeCompactedAccelerationStructureSize:rec_id(a[0]) toBuffer:(MTL4BufferRange){a[1],a[2]}]; break;
-    case RO_T_ADDR: [(id<MTL4ArgumentTable>)rec_id(a[0]) setAddress:a[1] atIndex:a[2]]; break;
-    case RO_T_TEX: [(id<MTL4ArgumentTable>)rec_id(a[0]) setTexture:(MTLResourceID){a[1]} atIndex:a[2]]; break;
-    case RO_T_SAMP: [(id<MTL4ArgumentTable>)rec_id(a[0]) setSamplerState:(MTLResourceID){a[1]} atIndex:a[2]]; break;
-    case RO_T_RESOURCE: [(id<MTL4ArgumentTable>)rec_id(a[0]) setResource:(MTLResourceID){a[1]} atBufferIndex:a[2]]; break;
+    case RO_T_ADDR:     { __unsafe_unretained id t = rec_id(a[0]); if (__builtin_expect(t && object_getClass(t) != g_rx_timp.cls, 0)) rx_timp_load(t);
+        if (__builtin_expect(t && g_rx_timp.set_addr != NULL, 1)) g_rx_timp.set_addr(t, @selector(setAddress:atIndex:), a[1], a[2]); else [(id<MTL4ArgumentTable>)t setAddress:a[1] atIndex:a[2]]; break; }
+    case RO_T_TEX:      { __unsafe_unretained id t = rec_id(a[0]); if (__builtin_expect(t && object_getClass(t) != g_rx_timp.cls, 0)) rx_timp_load(t);
+        if (__builtin_expect(t && g_rx_timp.set_tex  != NULL, 1)) g_rx_timp.set_tex(t, @selector(setTexture:atIndex:), (MTLResourceID){a[1]}, a[2]); else [(id<MTL4ArgumentTable>)t setTexture:(MTLResourceID){a[1]} atIndex:a[2]]; break; }
+    case RO_T_SAMP:     { __unsafe_unretained id t = rec_id(a[0]); if (__builtin_expect(t && object_getClass(t) != g_rx_timp.cls, 0)) rx_timp_load(t);
+        if (__builtin_expect(t && g_rx_timp.set_samp != NULL, 1)) g_rx_timp.set_samp(t, @selector(setSamplerState:atIndex:), (MTLResourceID){a[1]}, a[2]); else [(id<MTL4ArgumentTable>)t setSamplerState:(MTLResourceID){a[1]} atIndex:a[2]]; break; }
+    case RO_T_RESOURCE: { __unsafe_unretained id t = rec_id(a[0]); if (__builtin_expect(t && object_getClass(t) != g_rx_timp.cls, 0)) rx_timp_load(t);
+        if (__builtin_expect(t && g_rx_timp.set_res  != NULL, 1)) g_rx_timp.set_res(t, @selector(setResource:atBufferIndex:), (MTLResourceID){a[1]}, a[2]); else [(id<MTL4ArgumentTable>)t setResource:(MTLResourceID){a[1]} atBufferIndex:a[2]]; break; }
     case RO_LABEL: [(id<MTL4CommandEncoder>)e setLabel:rec_id(a[0])]; break;
     case RO_R_TS: [(id<MTL4RenderCommandEncoder>)e writeTimestampWithGranularity:a[1] afterStage:a[2] intoHeap:rec_id(a[0]) atIndex:a[3]];
         if (g_rx_want_stamp && g_rx_npend && rec_id(a[0]) == (id)g_ts_heap) { g_rx_stamp_heap[g_rx_npend - 1] = rec_id(a[0]); g_rx_stamp[g_rx_npend - 1] = (int)a[3]; g_rx_want_stamp = 0; }   // the submission's begin stamp: where the deferred one before it ends
@@ -410,7 +513,7 @@ static __attribute__((noinline, cold)) rec_t *rec_put_slow(uint32_t op, uint32_t
             if (pthread_create(&th, &at, rec_thread, NULL)) MDIE("deferred encoding: cannot start the encode thread"); pthread_attr_destroy(&at); g_rb_started = 1; }
         g_rb_cur = g_rb_free; if (g_rb_cur) g_rb_free = g_rb_cur->next;
         pthread_mutex_unlock(&g_rb_mu);
-        if (!g_rb_cur) { g_rb_cur = malloc(sizeof *g_rb_cur); if (!g_rb_cur) MDIE("deferred encoding: out of memory"); }
+        if (!g_rb_cur) g_rb_cur = rec_blk_alloc();
         g_rb_cur->n = 0;
     }
     rec_t *r = &g_rb_cur->r[g_rb_cur->n++]; r->op = op; r->nobj = nobj; return r;
@@ -451,7 +554,7 @@ static void rec_wake_for_fence(uint64_t fence) {
 // does not wait for the encode thread
 static rec_blk *rec_own_begin(void) {
     pthread_mutex_lock(&g_rb_mu); rec_blk *b = g_rb_free; if (b) g_rb_free = b->next; pthread_mutex_unlock(&g_rb_mu);
-    if (!b) { b = malloc(sizeof *b); if (!b) MDIE("deferred encoding: out of memory"); }
+    if (!b) b = rec_blk_alloc();
     b->n = 0; return b;
 }
 static rec_t *rec_own_put(rec_blk *b, uint32_t op, uint32_t nobj) { if (b->n == REC_BLK) MDIE("deferred encoding: an own block is full"); rec_t *r = &b->r[b->n++]; r->op = op; r->nobj = nobj; return r; }
@@ -587,10 +690,10 @@ static void rec_commit(id cb, DmCommitFB *fb, int end) {   // end: REC_CMT_NOW /
     q4_commit_slow(elapsed, "rec_commit (main command buffer)");
 }
 // An upload batch: its place in the queue is after what is recorded so far (it reads no uniform shadow)
-static void rec_commit_upload(id cb, MTL4CommitOptions *o) {
+static void rec_commit_upload(id cb, MTL4CommitOptions *o, int slot) {
     if (rec_on() && g_rb_started) {
         rec_t *r = rec_put(RO_COMMIT_REAL, 2);
-        r->a[0] = rec_obj(o); r->a[1] = rec_obj(cb); r->a[2] = (uintptr_t)"encode thread (upload batch)";
+        r->a[0] = rec_obj(o); r->a[1] = rec_obj(cb); r->a[2] = (uintptr_t)"encode thread (upload batch)"; r->a[3] = (uint64_t)(slot + 1);
         return;
     }
     id<MTL4CommandBuffer> buffers[] = {cb};
@@ -598,6 +701,7 @@ static void rec_commit_upload(id cb, MTL4CommitOptions *o) {
     uint64_t elapsed = q4_commit_elapsed(buffers, 1, o);
     rx_mark_locked();
     pthread_mutex_unlock(&g_res_commit_mu);
+    if (slot >= 0 && slot < UP_ALLOC_SLOTS) atomic_store_explicit(&g_up_slot_mtlcommit_ns[slot], clock_gettime_nsec_np(CLOCK_MONOTONIC), memory_order_relaxed);
     q4_commit_slow(elapsed, "rec_commit_upload (upload batch)");
 }
 // A queue operation (a sparse texture's mapping update, nvn_mtl.m sparse_*): on the encoding thread in its place among the recorded commits, so it reaches the queue before the upload batch

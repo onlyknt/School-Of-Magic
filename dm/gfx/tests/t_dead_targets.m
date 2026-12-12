@@ -50,7 +50,7 @@ int main(void) { @autoreleasepool {
     pass(160);
     CHECK(!shared(ta) && !tex_get(a.serial), "a target drawn over and unused for TU_IDLE goes, with its serial entry");
     CHECK(pool_unwritten_target(&a), "a pool walk reads it as the dummy until a pass writes it");
-    os_unfair_lock_lock(&g_rmu); CHECK(!g_treg[5].view, "its texture ID dropped its view"); CHECK(g_treg[6].view != NULL, "an ID of a target that stays keeps its view"); os_unfair_lock_unlock(&g_rmu);
+    os_unfair_lock_lock(&g_rmu); CHECK(!g_treg_hot[5].view, "its texture ID dropped its view"); CHECK(g_treg_hot[6].view != NULL, "an ID of a target that stays keeps its view"); os_unfair_lock_unlock(&g_rmu);
     CHECK(shared(tb) && tex_get(b.serial) == tb, "the target that drew over it stays (written after nothing over it)");
     CHECK(shared(tc), "a target nothing overlaps stays");
     CHECK(shared(td), "a target read every frame stays");

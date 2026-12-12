@@ -832,7 +832,7 @@ static void pool_depth_snapshot_case(void) {
     CHECK(!fb_pool_table(&fs->rf.b[1]) && !g_fb_dread, "a cube table neither needs replacement nor prevents a 2D depth snapshot");
     if (first) {
         const uint64_t *rid = (const uint64_t *)((const uint8_t *)first.contents + DMSH_POOL_HEAD);
-        id<MTLTexture> view = g_fb_pool_views[@(g_treg[713].view_rid)];
+        id<MTLTexture> view = g_fb_pool_views[@(g_treg_hot[713].view_rid)];
         CHECK(rid[712] == snap.gpuResourceID._impl && snap != original, "pool depth uses the copied attachment");
         CHECK(view.pixelFormat == MTLPixelFormatX32_Stencil8 && view.parentTexture == snap && rid[713] == view.gpuResourceID._impl,
               "an aliased stencil view uses the stencil plane of the same copy");

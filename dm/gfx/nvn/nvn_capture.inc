@@ -25,7 +25,7 @@ static nvn_hmap g_cap_seg = {.klen = 8}, g_cap_read = {.klen = 8};
 static int g_cap_no_read;   // at the present: the frame is rendered, nothing may be read back as an input any more
 static uint32_t g_cap_ntex, g_cap_nprog, g_cap_ndpol, g_cap_nsync, g_cap_npool;
 static cap_buf g_cap_tobj, g_cap_pobj, g_cap_progb, g_cap_dpolb, g_cap_kind;   // objects interned since the last flush
-static treg_t *g_cap_treg0; static int g_cap_ntreg0; static samp_par *g_cap_sreg0; static uint8_t *g_cap_sreg0_ok; static int g_cap_nsreg0;   // the registries as last written
+static treg_t *g_cap_treg0; static uint8_t *g_cap_treg0_ok; static int g_cap_ntreg0; static samp_par *g_cap_sreg0; static uint8_t *g_cap_sreg0_ok; static int g_cap_nsreg0;   // the registries as last written (g_cap_treg0_ok: the snapshot's ok flags, in g_treg_hot since Wave 13G)
 
 static int nvn_cap_enabled(void) {
     if (g_cap_frame >= 0) return g_cap_frame > 0 && !g_cap_done;
@@ -350,16 +350,16 @@ static void cap_tex_read(const tex_t *t, int rec) {   // rec: named by a record 
 static void cap_registries(uint32_t submit) {   // the entries that differ from the last written ones (all of them at submit 1)
     cap_buf tb = {0}, sb = {0}; tex_t *reads = NULL; int nreads = 0;
     os_unfair_lock_lock(&g_rmu);
-    if (g_cap_ntreg0 < g_ntreg) { g_cap_treg0 = realloc(g_cap_treg0, g_ntreg * sizeof *g_cap_treg0); memset(g_cap_treg0 + g_cap_ntreg0, 0, (g_ntreg - g_cap_ntreg0) * sizeof *g_cap_treg0); g_cap_ntreg0 = g_ntreg; }
+    if (g_cap_ntreg0 < g_ntreg) { g_cap_treg0 = realloc(g_cap_treg0, g_ntreg * sizeof *g_cap_treg0); memset(g_cap_treg0 + g_cap_ntreg0, 0, (g_ntreg - g_cap_ntreg0) * sizeof *g_cap_treg0); g_cap_treg0_ok = realloc(g_cap_treg0_ok, g_ntreg); memset(g_cap_treg0_ok + g_cap_ntreg0, 0, g_ntreg - g_cap_ntreg0); g_cap_ntreg0 = g_ntreg; }
     reads = malloc((size_t)MAX(g_ntreg, 1) * sizeof *reads);
     for (int i = 0; i < g_ntreg; i++) {
         treg_t *r = &g_treg[i], *o = &g_cap_treg0[i];
-        if (r->ok == o->ok && (!r->ok || (r->gone == o->gone && r->has_v == o->has_v && !memcmp(&r->t, &o->t, sizeof r->t) && (!r->has_v || !memcmp(&r->v, &o->v, sizeof r->v))))) continue;
-        cap_treg e = {i, (uint8_t)r->ok, (uint8_t)r->has_v, (uint8_t)(r->ok && r->gone), 0, r->t, r->v}; o->ok = r->ok; o->gone = r->gone; o->has_v = r->has_v; o->t = r->t; o->v = r->v;
+        if (g_treg_hot[r - g_treg].ok == g_cap_treg0_ok[i] && (!g_treg_hot[r - g_treg].ok || (r->gone == o->gone && r->has_v == o->has_v && !memcmp(&r->t, &o->t, sizeof r->t) && (!r->has_v || !memcmp(&r->v, &o->v, sizeof r->v))))) continue;
+        cap_treg e = {i, (uint8_t)g_treg_hot[r - g_treg].ok, (uint8_t)r->has_v, (uint8_t)(g_treg_hot[r - g_treg].ok && r->gone), 0, r->t, r->v}; g_cap_treg0_ok[i] = g_treg_hot[r - g_treg].ok; o->gone = r->gone; o->has_v = r->has_v; o->t = r->t; o->v = r->v;
         // An ID whose memory pool was finalized: the pool object is freed, and Pokemon Scarlet reuses the memory (its registry entries read a texture's bytes as their pool's
         // address, size and mode). Nothing makes a texture from such an ID, so neither the pool nor the storage is captured
         if (e.gone) e.t.pool = NULL, e.t.mem = NULL;
-        else if (r->ok) reads[nreads++] = r->t;
+        else if (g_treg_hot[r - g_treg].ok) reads[nreads++] = r->t;
         cap_buf_put(&tb, &e, sizeof e);
     }
     if (g_cap_nsreg0 < g_nsreg) { g_cap_sreg0 = realloc(g_cap_sreg0, g_nsreg * sizeof *g_cap_sreg0); g_cap_sreg0_ok = realloc(g_cap_sreg0_ok, g_nsreg); memset(g_cap_sreg0_ok + g_cap_nsreg0, 0, g_nsreg - g_cap_nsreg0); g_cap_nsreg0 = g_nsreg; }

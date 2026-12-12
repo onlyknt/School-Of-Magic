@@ -7,7 +7,7 @@
 # tex_dirty_upload, core_preempt, vconv_range, present_interval) keep their defaults for a developer: a minute's boot without input
 # cannot tell the games that need them (Tears of the Kingdom) from those that only use what they answer (Breath of the Wild's flushed textures).
 # Usage: profile_guess.py <ExeFS dir> <romfs_manifest.tsv | RomFS dir>   the facts and the guessed keys
-#        profile_guess.py --check [<NSP root>]                        every profile in dm/games against its extraction under <NSP root> (default <extraction root>): where the guess differs
+#        profile_guess.py --check [<NSP root>]                        every profile in dm/games against its extraction under <NSP root> (default /Volumes/T7/nsp): where the guess differs
 import collections, re, struct, sys, zipfile, zlib
 from pathlib import Path
 from typing import TypedDict
@@ -797,7 +797,7 @@ def check(root):
 if __name__ == '__main__':
     a = sys.argv[1:]
     if a[:1] == ['--check']:
-        sys.exit(1 if check(a[1] if len(a) > 1 else '<extraction root>') else 0)
+        sys.exit(1 if check(a[1] if len(a) > 1 else '/Volumes/T7/nsp') else 0)
     if len(a) != 2: sys.exit(__doc__ or 'usage: profile_guess.py <ExeFS dir> <romfs_manifest.tsv | RomFS dir> | profile_guess.py --check [<NSP root>]')
     import nso as loader   # dm/tools/nso.py (nso here is this file's own reader)
     try: F = facts_of(*a)

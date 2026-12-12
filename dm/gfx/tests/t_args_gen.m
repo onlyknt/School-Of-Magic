@@ -23,6 +23,7 @@ static uint64_t enc_n(void) { uint64_t e, r, p; mtl_args_stats(&e, &r, &p); retu
 static uint64_t reuse_n(void) { uint64_t e, r, p; mtl_args_stats(&e, &r, &p); return r; }
 static uint64_t patch_n(void) { uint64_t e, r, p; mtl_args_stats(&e, &r, &p); return p; }
 static void bind_ssbo(void *addr) { p_bind_buf b = {.stage = 2, .index = 0, .addr = (uint64_t)addr, .size = 64}; state_op(OP_BIND_SSBO, &b); }
+static void kgen_snap(NvShader *s, int st) { s->ab_ggen = g_args_ggen[st]; s->ab_pushgen = g_args_pgen[st]; for (int k = 0; k < 4; k++) s->ab_kgen[k] = g_args_kgen[st][k]; }   // Wave 13J (+13L push)
 static void bind_ubo(void *addr) { p_bind_buf b = {.stage = 2, .index = 0, .addr = (uint64_t)addr, .size = 16}; state_op(OP_BIND_UBO, &b); }
 
 static void composite_slots(void) {
@@ -230,20 +231,91 @@ int main(void) { @autoreleasepool {
         CHECK(encode_args((id<MTLCommandEncoder>)en4, vp2, 2, 0), "vp2 encoded");
         uint64_t g0 = g_args_gen[0], g1 = g_args_gen[1], g2 = g_args_gen[2], g3 = g_args_gen[3], g4 = g_args_gen[4], g5 = g_args_gen[5];
         state_op(OP_BIND_PROGRAM, &bpc);
-        CHECK(g_args_gen[0] == g0 && g_args_gen[1] == g1 && g_args_gen[2] == g2 && g_args_gen[3] == g3 && g_args_gen[4] == g4 && g_args_gen[5] != g5, "compute program switch dirties only stage 5");
+        CHECK(g_args_gen[0] == g0 && g_args_gen[1] == g1 && g_args_gen[2] == g2 && g_args_gen[3] == g3 && g_args_gen[4] == g4 && g_args_gen[5] == g5, "compute program switch dirties no stage generation (Wave 13L: blocks are per-shader)");
         state_op(OP_BIND_PROGRAM, &bp1);
         CHECK(encode_args((id<MTLCommandEncoder>)en4, vp, 2, 0), "vp reused after program switch");
         CHECK(enc_n() == ep0 + 2 && reuse_n() == rp0 + 1, "OP_BIND_PROGRAM switch with unchanged bindings reuses block");
         bind_ubo(u2);
         CHECK(encode_args((id<MTLCommandEncoder>)en4, vp, 2, 0), "vp patched after UBO change");
         CHECK(enc_n() == ep0 + 2 && patch_n() == pp0 + 1, "bindless pool shader uses patch path when only UBO changes");
-        g_psnap_gen++;
+        g_pool_snap_gen++;
         bind_ubo(u1);
         CHECK(encode_args((id<MTLCommandEncoder>)en4, vp, 2, 0), "vp re-encoded after pool snapshot gen bump");
         CHECK(enc_n() == ep0 + 3 && patch_n() == pp0 + 1, "pool snapshot bump forces full encode instead of patching");
         enc_c_end(en4);
         CHECK(mtl_wait(mtl_sub_commit(), 5000000000ull), "bindless pool patch submission completed"); mtl_drain();
         serial_del(p1.serial); serial_del(p2.serial); serial_del(pc.serial);
+    }
+    // Wave 13J: per-kind generations - a bind class a shader does not read leaves its block current (mask 0
+    // never falls to a kind bind), the classes it reads invalidate it, and a generic dirty invalidates all.
+    {
+        NvShader *k0 = [NvShader new]; k0->rf.nb = 2;   // CBUF + pool only: mask 0
+        k0->rf.b[0] = (nvn_rbind){.kind = NVN_RB_CBUF, .reg = 0, .aid = 0};
+        k0->rf.b[1] = (nvn_rbind){.kind = NVN_RB_TEXP, .dtt = MTLTextureType2D, .dpf = NVN_DPF_FLOAT, .aid = 1};
+        NvShader *k1 = [NvShader new]; k1->rf.nb = 2;   // direct TEX + IMG: mask bits 0+3
+        k1->rf.b[0] = (nvn_rbind){.kind = NVN_RB_TEX, .reg = 3, .aid = 0};
+        k1->rf.b[1] = (nvn_rbind){.kind = NVN_RB_IMG, .reg = 1, .aid = 1};
+        p_bind_handles th = {.stage = 2, .first = 0, .n = 1}; th.h[0] = 0x1110001;
+        p_bind_handles sh2 = {.stage = 2, .first = 0, .n = 1}; sh2.h[0] = 0x2220002;
+        p_bind_handles ih = {.stage = 2, .first = 0, .n = 1}; ih.h[0] = 0x3330003;
+        kgen_snap(k0, 2); kgen_snap(k1, 2);
+        CHECK(args_gen_ok(k0, 2) && args_gen_ok(k1, 2), "snapshot generations are current");
+        CHECK(k0->ab_kind_mask == 0 && k1->ab_kind_mask == ((1u << 0) | (1u << 3)), "kind masks built from bindings");
+        state_op(OP_BIND_TEX, &th);
+        CHECK(args_gen_ok(k1, 2) && args_gen_ok(k0, 2), "a texture bind to slot 0 leaves the slot-3 reader current (Wave 13L per-slot)");
+        kgen_snap(k1, 2);
+        state_op(OP_BIND_SAMP, &sh2);
+        CHECK(args_gen_ok(k1, 2) && args_gen_ok(k0, 2), "a sampler bind leaves TEX/IMG and mask-0 shaders current");
+        state_op(OP_BIND_IMG, &ih);
+        CHECK(!args_gen_ok(k1, 2) && args_gen_ok(k0, 2), "an image bind invalidates only image readers");
+        kgen_snap(k1, 2);
+        bind_ssbo(x);
+        CHECK(args_gen_ok(k1, 2) && args_gen_ok(k0, 2), "a storage bind leaves TEX/IMG and mask-0 shaders current");
+        // Wave 13L per-slot: k1 reads TEX slot 3 - a bind to slot 5 leaves it current, to slot 3 invalidates
+        { p_bind_handles t5 = {.stage = 2, .first = 5, .n = 1}; t5.h[0] = 0x7770007; state_op(OP_BIND_TEX, &t5);
+          CHECK(args_gen_ok(k1, 2), "tex bind to an unread slot leaves the shader current");
+          p_bind_handles t3 = {.stage = 2, .first = 3, .n = 1}; t3.h[0] = 0x8880008; state_op(OP_BIND_TEX, &t3);
+          CHECK(!args_gen_ok(k1, 2), "tex bind to the read slot invalidates");
+          kgen_snap(k1, 2); }
+        // Wave 13L per-reg SSBO: k2 reads SBUFP reg 0 only
+        { NvShader *k2 = [NvShader new]; k2->rf.nb = 2;
+          k2->rf.b[0] = (nvn_rbind){.kind = NVN_RB_SBUFP, .reg = 0, .aid = 0};
+          k2->rf.b[1] = (nvn_rbind){.kind = NVN_RB_CBUF, .reg = 0, .aid = 1};
+          kgen_snap(k2, 2);
+          p_bind_buf b1 = {.stage = 2, .index = 1, .addr = (uint64_t)y, .size = 64}; state_op(OP_BIND_SSBO, &b1);
+          CHECK(args_gen_ok(k2, 2), "ssbo bind to an unread reg leaves the shader current");
+          bind_ssbo(y);
+          CHECK(!args_gen_ok(k2, 2), "ssbo bind to the read reg invalidates"); }
+        // Wave 13L push: only push readers fall to a push-constant change
+        { NvShader *k3 = [NvShader new]; k3->rf.nb = 2;
+          k3->rf.b[0] = (nvn_rbind){.kind = NVN_RB_PUSH, .reg = 0, .aid = 0};
+          k3->rf.b[1] = (nvn_rbind){.kind = NVN_RB_CBUF, .reg = 0, .aid = 1};
+          struct { p_push_const h; uint8_t buf[16]; } pcw = {.h = {.compute = 0, .offset = 0, .size = 16}}; memset(pcw.buf, 0x5a, 16);   // p_push_const's data is a flexible array: storage follows the header
+          kgen_snap(k3, 2); kgen_snap(k0, 2);
+          state_op(OP_PUSH_CONST, &pcw.h);
+          CHECK(!args_gen_ok(k3, 2), "push change invalidates a push reader");
+          CHECK(args_gen_ok(k0, 2), "push change leaves a non-push shader current"); }
+        args_dirty(2);
+        CHECK(!args_gen_ok(k1, 2) && !args_gen_ok(k0, 2), "a generic dirty invalidates every shader on the stage");
+        // encode level: shader a reads SSBO+CBUF (mask bit 2): TEX/SAMP binds reuse its block, an SSBO bind re-encodes
+        mtl_sub_begin(); state_reset();
+        id<MTL4ComputeCommandEncoder> en5 = enc_c_begin(); args_dirty_all();
+        bind_ssbo(x); bind_ubo(u1);
+        uint64_t ek0 = enc_n(), rk5 = reuse_n();
+        CHECK(encode_args((id<MTLCommandEncoder>)en5, a, 2, 0), "a encoded (kind test)"); enc_c_pso(en5, pa); enc_c_dispatch(en5, MTLSizeMake(1,1,1), MTLSizeMake(1,1,1));
+        [en5 barrierAfterEncoderStages:MTLStageDispatch beforeEncoderStages:MTLStageDispatch visibilityOptions:MTL4VisibilityOptionDevice];
+        state_op(OP_BIND_TEX, &th); th.h[0] = 0x4440004; state_op(OP_BIND_TEX, &th);
+        state_op(OP_BIND_SAMP, &sh2); sh2.h[0] = 0x5550005; state_op(OP_BIND_SAMP, &sh2);
+        CHECK(encode_args((id<MTLCommandEncoder>)en5, a, 2, 0), "a re-encoded check");
+        CHECK(enc_n() == ek0 + 1 && reuse_n() == rk5 + 1, "TEX/SAMP binds reuse an SSBO-only shader's block");
+        enc_c_pso(en5, pa); enc_c_dispatch(en5, MTLSizeMake(1,1,1), MTLSizeMake(1,1,1));
+        [en5 barrierAfterEncoderStages:MTLStageDispatch beforeEncoderStages:MTLStageDispatch visibilityOptions:MTL4VisibilityOptionDevice];
+        bind_ssbo(y);
+        CHECK(encode_args((id<MTLCommandEncoder>)en5, a, 2, 0), "a after ssbo bind");
+        CHECK(enc_n() == ek0 + 2, "an SSBO bind re-encodes the SSBO reader's block");
+        enc_c_pso(en5, pa); enc_c_dispatch(en5, MTLSizeMake(1,1,1), MTLSizeMake(1,1,1));
+        enc_c_end(en5);
+        CHECK(mtl_wait(mtl_sub_commit(), 5000000000ull), "kind-test submission completed"); mtl_drain();
     }
     printf("t_args_gen: %d checks, %d failed\n", checks, failed); return failed != 0;
 } }

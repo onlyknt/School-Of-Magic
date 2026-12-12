@@ -62,6 +62,8 @@ private struct LauncherSurface: View {
                             onEditProfile: beginEditingProfile,
                             onChooseCloudFolder: { isShowingFolderPicker = true }
                         )
+                    case .dev:
+                        DevPanel(model: model)
                     }
                 }
                 .frame(maxWidth: .infinity, maxHeight: .infinity)
@@ -194,6 +196,7 @@ private struct NavigationTabs: View {
         HStack(spacing: 4) {
             tabButton("Play", tab: .play)
             tabButton("Settings", tab: .settings)
+            tabButton("Dev", tab: .dev)
         }
         .padding(4)
         .background(LauncherTheme.surfaceContainer,
@@ -401,6 +404,167 @@ private struct SettingsPanel: View {
     }
 }
 
+/// Dev tab: the game's own hidden settings, at their stock defaults (every scalability group
+/// Low, the post-effect toggles on, ray tracing off). Applied on Play to GameUserSettings.ini;
+/// the list scrolls inside the fixed design canvas.
+private struct DevPanel: View {
+    @ObservedObject var model: LauncherPresentationModel
+
+    var body: some View {
+        ScrollView(.vertical, showsIndicators: false) {
+            VStack(spacing: 12) {
+                SettingsCard {
+                    DevSectionLabel("Presets")
+
+                    HStack(spacing: 8) {
+                        presetButton("A18", preset: .a18) { model.applyA18ProPreset(handheldMaterialTierCooked: true) }
+                        presetButton("Default", preset: .low) { model.resetDevSettings() }
+                        presetButton("Med", preset: .medium) { model.applyScalabilityPreset(.medium) }
+                        presetButton("High", preset: .high) { model.applyScalabilityPreset(.high) }
+                        presetButton("Cine", preset: .cinematic) { model.applyScalabilityPreset(.cinematic) }
+                    }
+                    .padding(.horizontal, 16)
+                    .padding(.top, 4)
+                    .padding(.bottom, 12)
+                }
+
+                SettingsCard {
+                    DevSectionLabel("Scalability")
+
+                    ForEach(Array(ScalabilityGroup.allCases.enumerated()), id: \.element.id) { index, group in
+                        if index > 0 { SettingDivider() }
+
+                        SettingRow(icon: group.icon, title: group.title) {
+                            SegmentedControl(
+                                values: ScalabilityLevel.selectableCases,
+                                selection: scalabilityBinding(group),
+                                accessibilityLabel: group.title
+                            ) { $0.title }
+                        }
+                    }
+                }
+                .disabled(model.a18Locked)
+                .opacity(model.a18Locked ? 0.45 : 1)
+
+                SettingsCard {
+                    DevSectionLabel("Post effects")
+
+                    devToggleRow(icon: "center_focus_strong", title: "Depth of field", isOn: $model.depthOfField)
+                    SettingDivider()
+                    devToggleRow(icon: "contrast", title: "Chromatic aberration", isOn: $model.chromaticAberration)
+                    SettingDivider()
+                    devToggleRow(icon: "photo", title: "Film grain", isOn: $model.filmGrain)
+                    SettingDivider()
+                    devToggleRow(icon: "motion_blur", title: "Motion blur", isOn: $model.motionBlur)
+                    SettingDivider()
+                    devToggleRow(icon: "camera", title: "Cine camera shake", isOn: $model.cineCameraShake)
+                }
+                .disabled(model.a18Locked)
+                .opacity(model.a18Locked ? 0.45 : 1)
+
+                SettingsCard {
+                    DevSectionLabel("Tracing & frame")
+
+                    devToggleRow(icon: "dark_mode", title: "Ray-traced shadows", isOn: $model.raytracingShadows)
+                    SettingDivider()
+                    devToggleRow(icon: "diamond", title: "Ray-traced reflections", isOn: $model.raytracingReflections)
+                    SettingDivider()
+                    devToggleRow(icon: "layers", title: "Ray-traced ambient occlusion", isOn: $model.raytracingAO)
+                    SettingDivider()
+                    devToggleRow(icon: "refresh", title: "VSync", isOn: $model.vsync)
+                    SettingDivider()
+                    devToggleRow(icon: "aspect_ratio", title: "Dynamic resolution", isOn: $model.dynamicResolution)
+                    SettingDivider()
+                    devToggleRow(icon: "timer", title: "Uncapped frame rate", isOn: $model.frameRateUncapped)
+                }
+                .disabled(model.a18Locked)
+                .opacity(model.a18Locked ? 0.45 : 1)
+
+                HStack(spacing: 8) {
+                    Text("Defaults match the stock Switch profile. Changes apply on Play.")
+                        .font(LauncherTheme.body)
+                        .foregroundStyle(LauncherTheme.onSurfaceVariant)
+
+                    Spacer(minLength: 0)
+
+                    Button(action: model.resetDevSettings) {
+                        HStack(spacing: 4) {
+                            LauncherSymbol("restart_alt", size: 14)
+                            Text("Reset to defaults")
+                                .font(LauncherTheme.label)
+                                .tracking(0.6)
+                        }
+                        .foregroundStyle(LauncherTheme.primary)
+                    }
+                    .buttonStyle(PressableButtonStyle())
+                    .accessibilityIdentifier("launcher.dev.reset")
+                }
+            }
+            .padding(.vertical, 2)
+        }
+        .frame(maxWidth: 560)
+        .frame(maxWidth: .infinity, maxHeight: .infinity)
+        .accessibilityIdentifier("launcher.panel.dev")
+    }
+
+    /// One preset button: gold-filled while its preset is active. A18 also greys out (disables and
+    /// dims) every manual control below; the uniform presets leave them enabled. Epic has no
+    /// preset - it matches Cinematic on this profile.
+    private func presetButton(_ title: String, preset: DevPreset, action: @escaping () -> Void) -> some View {
+        let selected = model.devPreset == preset
+        return Button(action: action) {
+            Text(title)
+                .font(LauncherTheme.label)
+                .tracking(0.6)
+                .frame(maxWidth: .infinity)
+                .padding(.horizontal, 10)
+                .padding(.vertical, 6)
+                .foregroundStyle(selected ? LauncherTheme.onPrimary : LauncherTheme.onSurfaceVariant)
+                .background(selected ? LauncherTheme.primary : .clear,
+                            in: RoundedRectangle(cornerRadius: LauncherTheme.radiusSM, style: .continuous))
+                .overlay {
+                    RoundedRectangle(cornerRadius: LauncherTheme.radiusSM, style: .continuous)
+                        .stroke(selected ? LauncherTheme.primary.opacity(0.40) : LauncherTheme.outlineVariant.opacity(0.60), lineWidth: 1)
+                }
+        }
+        .buttonStyle(PressableButtonStyle())
+        .accessibilityAddTraits(selected ? .isSelected : [])
+        .accessibilityIdentifier("launcher.dev.preset.\(title.lowercased())")
+    }
+
+    private func scalabilityBinding(_ group: ScalabilityGroup) -> Binding<ScalabilityLevel> {
+        Binding(
+            get: { model.scalability[group] ?? .low },
+            set: { model.setScalability($0, group: group) }
+        )
+    }
+
+    private func devToggleRow(icon: String, title: String, isOn: Binding<Bool>) -> some View {
+        SettingRow(icon: icon, title: title) {
+            GoldSwitch(isOn: isOn, label: title)
+        }
+    }
+}
+
+private struct DevSectionLabel: View {
+    let title: String
+
+    init(_ title: String) {
+        self.title = title
+    }
+
+    var body: some View {
+        Text(title.uppercased())
+            .font(LauncherTheme.label)
+            .tracking(1.2)
+            .foregroundStyle(LauncherTheme.primary)
+            .frame(maxWidth: .infinity, alignment: .leading)
+            .padding(.horizontal, 16)
+            .padding(.top, 10)
+            .padding(.bottom, 2)
+    }
+}
+
 private struct ProfileEditorOverlay: View {
     @Binding var draftName: String
     let onCancel: () -> Void
@@ -573,6 +737,7 @@ private struct SegmentedControl<Value: Identifiable & Hashable>: View {
 
 private struct GoldSwitch: View {
     @Binding var isOn: Bool
+    var label: String = "Haptics"
 
     var body: some View {
         Button {
@@ -592,10 +757,10 @@ private struct GoldSwitch: View {
             .frame(width: 44, height: 24)
         }
         .buttonStyle(.plain)
-        .accessibilityLabel("Haptics")
+        .accessibilityLabel(label)
         .accessibilityValue(isOn ? "On" : "Off")
         .accessibilityAddTraits(isOn ? [.isButton, .isSelected] : .isButton)
-        .accessibilityIdentifier("launcher.haptics")
+        .accessibilityIdentifier(label == "Haptics" ? "launcher.haptics" : "launcher.switch.\(label.replacingOccurrences(of: " ", with: "-").lowercased())")
     }
 }
 
@@ -651,6 +816,10 @@ private struct CloudFolderButtonStyle: ButtonStyle {
 
 #Preview("Play", traits: .landscapeLeft) {
     LauncherScreenPreview(tab: .play)
+}
+
+#Preview("Dev", traits: .landscapeLeft) {
+    LauncherScreenPreview(tab: .dev)
 }
 
 private struct LauncherScreenPreview: View {

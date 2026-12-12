@@ -164,8 +164,69 @@ static void dependency(int mode) {
     }
     mtl_tex_release(&target);mtl_pool_del(cmd);mtl_drain();free(cmd);
 }
+// Wave 13K: gw_live_why agrees with gw_live, names the exact page that fired, and a set's 8th live page
+// is kept exact (GW_OVERX) instead of poisoning its whole set (GW_SET_OVER) while its slot is free.
+static void gw_contract(void) {
+    uint64_t fence = 0, rlo = 0, rhi = 0, done0 = g_done;
+    uint64_t qm = 0, wm = 0;
+    EXPECT("clean range: why none", GW_NONE, gw_live_why(0x7000000ull, 0x7001000ull, &fence, &rlo, &rhi, &qm, &wm));
+    EXPECT("clean range: not live", 0, gw_live(0x7000000ull, 0x7001000ull));
+    gw_put(0x7004000ull, 0x7005000ull, done0 + 100, done0);
+    EXPECT("written page: live as GW_PAGE", GW_PAGE, gw_live_why(0x7004800ull, 0x7004900ull, &fence, &rlo, &rhi, &qm, &wm));
+    EXPECT("written page: its fence", done0 + 100, fence);
+    EXPECT("written page: live", 1, gw_live(0x7004800ull, 0x7004900ull));
+    EXPECT("neighbour page: why none by exactness", GW_NONE, gw_live_why(0x7005000ull, 0x7006000ull, &fence, &rlo, &rhi, &qm, &wm));
+    EXPECT("neighbour page: not live", 0, gw_live(0x7005000ull, 0x7006000ull));
+    // fill one set's ways with live pages hashing there, then write an 8th: it lands in the exact slot
+    uint64_t slot = gw_slot(0x7100000ull >> 12);
+    int placed = 0; uint64_t eighth = 0;
+    for (uint64_t pg = 0x7100000ull >> 12; placed < 8 && pg < (0x7100000ull >> 12) + (1ull << 22); pg++) {
+        if (gw_slot(pg) != slot) continue;
+        gw_put(pg << 12, (pg + 1) << 12, done0 + 200, done0);
+        if (++placed == 8) eighth = pg;
+    }
+    EXPECT("eight live pages found for one set", 1, eighth != 0);
+    int w8 = gw_live_why(eighth << 12, (eighth + 1) << 12, &fence, &rlo, &rhi, &qm, &wm);
+    EXPECT("8th page kept exact, not set-overflow", GW_OVERX, w8);
+    // a page in the same set that was never written stays clean while the exact slot holds the 8th
+    uint64_t clean = 0;
+    for (uint64_t pg = 0x7100000ull >> 12; pg < (0x7100000ull >> 12) + (1ull << 22) && !clean; pg++)
+        if (gw_slot(pg) == slot && pg != eighth && gw_live_why(pg << 12, (pg + 1) << 12, &fence, &rlo, &rhi, &qm, &wm) == GW_NONE && !gw_live(pg << 12, (pg + 1) << 12)) clean = pg;
+    EXPECT("unwritten sibling page in the overflowed set stays clean", 1, clean != 0);
+    // wide write (> GW_PAGES pages) is named with its range
+    gw_put(0x8000000ull, 0x8000000ull + ((uint64_t)GW_PAGES + 64ull) * 4096ull, done0 + 300, done0);
+    EXPECT("wide write named", GW_WIDE, gw_live_why(0x8000000ull + 4096, 0x8000000ull + 8192, &fence, &rlo, &rhi, &qm, &wm));
+    EXPECT("wide write range kept", 0x8000000ull, rlo);
+    // Wave 13L sub-page masks: a write to line 0 of a page must not poison line 36 (the log_3_3 quad index)
+    {
+        uint64_t base = 0x60000000ull, d0 = atomic_load(&g_done);
+        pend_reset();
+        sbw_note(base, 64, SBW_GPU);
+        EXPECT("sbw: line 0 written hits line 0", 1, sbw_hits(base, base + 64));
+        EXPECT("sbw: line 0 written spares line 36", 0, sbw_hits(base + 0x900, base + 0x90c));
+        gw_put(base, base + 64, d0 + 400, d0);
+        EXPECT("gw: line 0 written spares line 36", 0, gw_live(base + 0x900, base + 0x90c));
+        gw_put(base + 0x900, base + 0x90c, d0 + 400, d0);
+        EXPECT("gw: line 36 written hits line 36", 1, gw_live(base + 0x900, base + 0x90c));
+        EXPECT("gw why names page with masks", GW_PAGE, gw_live_why(base + 0x900, base + 0x90c, &fence, &rlo, &rhi, &qm, &wm));
+        EXPECT("gw why: queried line 36 in qmask", 1ull << 36, qm & (1ull << 36));
+        EXPECT("gw why: written mask has line 36", 1ull << 36, wm & (1ull << 36));
+        // (c) fence completes, a new live write to line 0 replaces the mask: line 36 clears
+        atomic_store(&g_done, d0 + 400);
+        gw_put(base, base + 64, d0 + 500, d0 + 400);
+        EXPECT("completed fence replaced: line 36 clear", 0, gw_live(base + 0x900, base + 0x90c));
+        EXPECT("completed fence replaced: line 0 live", 1, gw_live(base, base + 64));
+        // (d) while the line-36 fence is live, a line-0 write unions: line 36 stays live until the new fence
+        gw_put(base + 0x900, base + 0x90c, d0 + 600, d0 + 400);
+        gw_put(base, base + 64, d0 + 700, d0 + 400);
+        atomic_store(&g_done, d0 + 650);
+        EXPECT("union while live: line 36 live at F1<F2", 1, gw_live(base + 0x900, base + 0x90c));
+        atomic_store(&g_done, d0);
+    }
+    (void)done0;
+}
 int main(int argc,char **argv){@autoreleasepool{
     if(argc>1&&!strcmp(argv[1],"--access-bench"))return access_benchmark();
-    access_contract();drain_contract();mtl_init();empty_stream_contract();dependency(DEP_STORAGE);dependency(DEP_UNIFORM);dependency(RUN_EMPTY_STREAM);dependency(NORUN_UNALIGNED_STREAM);
+    access_contract();drain_contract();gw_contract();mtl_init();empty_stream_contract();dependency(DEP_STORAGE);dependency(DEP_UNIFORM);dependency(RUN_EMPTY_STREAM);dependency(NORUN_UNALIGNED_STREAM);
     printf("t_geometry_hazards: %d checks, %d failed\n",checks,failed);return failed!=0;
 }}

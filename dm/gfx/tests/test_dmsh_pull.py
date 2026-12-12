@@ -96,6 +96,25 @@ class PullingInputs(unittest.TestCase):
         self.assertEqual(dmsh_pull.variant(shader(['float4'], extra='constant float4& x [[buffer(16)]];\n'))[1], 'buffer 16 is taken')
         self.assertEqual(dmsh_pull.variant(shader(['float4']).replace('[[attribute(0)]]', '[[attribute(32)]]'))[1], 'an input at attribute 32 or above')
 
+    def test_already_pulling(self):   # Wave 13J: UE4-style packed fetch - no stage input, the body reads by [[vertex_id]]
+        def pulling(name):
+            return (f'\nvertex main0_out {name}(constant float4& u [[buffer(0)]], uint gl_VertexIndex [[vertex_id]], uint gl_InstanceIndex [[instance_id]])\n{{\n'
+                    '    main0_out out = {};\n    out.m_0 = u * float(gl_VertexIndex + gl_InstanceIndex);\n    out.gl_Position = out.m_0;\n    return out;\n}\n')
+        src = ('#include <metal_stdlib>\n#include <simd/simd.h>\n\nusing namespace metal;\n\nstruct main0_out\n{\n'
+               '    float4 m_0 [[user(locn0)]];\n    float4 gl_Position [[position, invariant]];\n    float gl_PointSize [[point_size]];\n};\n'
+               'static inline float helper(float x) { return x * 2.0; }\n')
+        src += pulling('main0') + pulling('main0_z')
+        src += '\nvertex void main0_gs(constant float4& u [[buffer(0)]], uint gl_VertexIndex [[vertex_id]], constant float4& dm_gs [[buffer(13)]])\n{\n    (void)u; (void)gl_VertexIndex; (void)dm_gs;\n}\n'
+        self.assertEqual(dmsh_pull.variant(src), (None, 'no stage input'))   # the host gets no pulling library for this shape
+        v, info = dmsh_pull.already(src)
+        self.assertEqual(info, {'entry': 'main0', 'entry_z': 'main0_z', 'slot': None, 'inputs': [], 'already': True})
+        self.assertNotIn('main0_gs', v); self.assertIn('helper(float x)', v)   # capture entry dropped, helpers kept
+        self.compiles(v)
+        # declined: a stage input is variant's job; without [[vertex_id]] the body cannot run per vertex; a texture parameter is not mesh-suppliable
+        self.assertEqual(dmsh_pull.already(shader(['float4']))[0], None)
+        self.assertTrue(dmsh_pull.already(src.replace(' [[vertex_id]]', ''))[1].startswith('a parameter not understood'))
+        self.assertTrue(dmsh_pull.already(src.replace('uint gl_InstanceIndex [[instance_id]]', 'texture2d<float> t [[texture(0)]]'))[1].startswith('a parameter a mesh entry cannot supply'))
+
     def test_attributes_past_16(self):   # NVN2's attributes 16-31 (Unreal Engine 5's vertex factories use 16): read through the layout block like the others
         v, info = dmsh_pull.variant(shader(['float4', 'uint4']).replace('[[attribute(1)]]', '[[attribute(16)]]'))
         self.assertIsNotNone(v, info); self.assertEqual(info['inputs'], [0, 16]); self.assertIn('dm_fetch(dm_lay, 16u,', v)

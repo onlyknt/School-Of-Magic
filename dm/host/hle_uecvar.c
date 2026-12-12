@@ -34,7 +34,29 @@ static ue_render_override g_ue_render[] = {
     {.env = "DM_UE_STATIC_MESH_LOD_DISTANCE_SCALE", .name = "r.StaticMeshLODDistanceScale", .min = 0.01, .max = 10},
     {.env = "DM_UE_SHADOW_QUALITY", .name = "r.ShadowQuality", .min = 0, .max = 5, .integer = 1},
     {.env = "DM_UE_SHADOW_DISTANCE_SCALE", .name = "r.Shadow.DistanceScale", .min = 0, .max = 10},
+    // the launcher Dev tab's per-group headline variables (values from the game's DefaultScalability.ini)
+    {.env = "DM_UE_POPULATION_DENSITY_SCALE", .name = "pm.PopulationDensityScale", .min = 0, .max = 4},
+    {.env = "DM_UE_STATION_WALKERS", .name = "SplineTraffic.MaxStationWalkers", .min = 0, .max = 500, .integer = 1},
+    {.env = "DM_UE_STATION_WALKER_DISTANCE", .name = "SplineTraffic.MaxStationDistance", .min = 0, .max = 500},   // float in the game (30.0), unlike MaxStationWalkers
+    {.env = "DM_UE_SEAT_FILLER_T3_SCALE", .name = "SeatFiller.PerTickerT3Scale", .min = 0, .max = 4},
+    {.env = "DM_UE_SEAT_FILLER_T4_SCALE", .name = "SeatFiller.PerTickerT4Scale", .min = 0, .max = 4},
+    {.env = "DM_UE_AA_QUALITY", .name = "r.PostProcessAAQuality", .min = 0, .max = 6, .integer = 1},
+    {.env = "DM_UE_BLOOM_QUALITY", .name = "r.BloomQuality", .min = 0, .max = 5, .integer = 1},
+    {.env = "DM_UE_EMITTER_SPAWN_SCALE", .name = "r.EmitterSpawnRateScale", .min = 0, .max = 4},
+    {.env = "DM_UE_MATERIAL_QUALITY", .name = "r.MaterialQualityLevel", .min = 0, .max = 3, .integer = 1},
+    {.env = "DM_UE_CLOUD_QUALITY", .name = "r.AvaVolumetricClouds.Quality", .min = 0, .max = 5, .integer = 1},
+    {.env = "DM_UE_SHADOW_MAX_RESOLUTION", .name = "r.Shadow.MaxResolution", .min = 0, .max = 8192, .integer = 1},
 };
+// UE4 EMaterialQualityLevel::Type is NON-MONOTONIC: 0=Low, 1=High, 2=Medium, 3=Epic. The Switch 2
+// cook contains only 0 (Handheld Low) and 2 (Docked Medium) permutations - confirmed on device by
+// forcing DM_UE_MATERIAL_QUALITY=0 with full color intact - while 1 and 3 were stripped and fall
+// back to WorldGridMaterial grey checkerboard. Clamp anything but 0/2 back to the stock Medium (2),
+// so a manual env.txt value can never inject an uncooked tier.
+static int sanitize_ue_material_quality(int req) {
+    if (req == 0 || req == 2) return req;
+    LOG("main: clamping DM_UE_MATERIAL_QUALITY %d -> 2 (Switch cook only has 0/Low and 2/Medium)", req);
+    return 2;
+}
 static void ue_render_tick(void) {
     static int initialized, active;
     if (!initialized) {
@@ -57,6 +79,7 @@ static void ue_render_tick(void) {
                 LOG("[RED] %s: Unreal %s not found in main's fixups; rewrite main with the updated ue_cvar.py; override ignored", o->env, o->name);
                 continue;
             }
+            if (o->integer && !strcmp(o->name, "r.MaterialQualityLevel")) v = sanitize_ue_material_quality((int32_t)v);
             if (o->integer) o->bits = (uint32_t)(int32_t)v;
             else { float f = (float)v; memcpy(&o->bits, &f, sizeof f); }
             o->enabled = 1; active = 1;
