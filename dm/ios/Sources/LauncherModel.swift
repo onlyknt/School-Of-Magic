@@ -113,6 +113,28 @@ enum DevPreset: String, CaseIterable {
     }
 }
 
+/// Device-RAM class for the host's memory budgets (the Dev tab's Memory row): 8 GB keeps the tuned
+/// stock eviction bands and the profile's app pool/mapping; 12 GB raises the eviction bands for
+/// ~12 GB devices (~8 GB free); 16 GB uncaps (console-native 9 GiB app pool, no proactive eviction -
+/// the whole Switch 2 memory footprint fits). Host-side sizing, not a game setting: it never unlocks
+/// A18, no preset touches it, and Reset returns it to 8 GB.
+enum DevMemMode: String, CaseIterable, Identifiable {
+    case gb8 = "8", gb12 = "12", gb16 = "16"
+
+    var id: String { rawValue }
+    var title: String { "\(rawValue) GB" }
+
+    /// DM_ALIAS_SIZE matching the mode's app pool (pool + the profile's 384 MiB mapping slack);
+    /// nil at 8 GB keeps the profile's mapping untouched.
+    var aliasSizeEnv: String? {
+        switch self {
+        case .gb8: return nil
+        case .gb12: return "0x198000000"   // 6 GiB pool in a 6.375 GiB alias region
+        case .gb16: return "0x258000000"   // 9 GiB pool in a 9.375 GiB alias region
+        }
+    }
+}
+
 /// A Phoenix scalability group: one row of the Dev tab, applied by the game from its own
 /// DefaultScalability.ini tables when the matching `sg.` digit is raised.
 enum ScalabilityGroup: String, CaseIterable, Identifiable {
@@ -195,6 +217,7 @@ final class LauncherPresentationModel: ObservableObject {
         static func sg(_ group: ScalabilityGroup) -> String { "launcher.sg." + group.rawValue }
         static func devToggle(_ name: String) -> String { "launcher.dev." + name }
         static let devPreset = "launcher.devPreset"
+        static let devMemMode = "launcher.devMemMode"
     }
 
     private let defaults: UserDefaults
@@ -294,6 +317,12 @@ final class LauncherPresentationModel: ObservableObject {
         didSet { if !ignoreSaved { defaults.set(devPreset.rawValue, forKey: Keys.devPreset) } }
     }
     var a18Locked: Bool { devPreset == .a18 }
+
+    /// The Dev tab Memory row (persisted): the host memory-budget class. Independent of the preset
+    /// lock - A18 greys out the game-setting controls, not the device sizing.
+    @Published var devMemMode: DevMemMode = .gb8 {
+        didSet { if !ignoreSaved { defaults.set(devMemMode.rawValue, forKey: Keys.devMemMode) } }
+    }
     private var applyingPreset = false
 
     private func persistToggle(_ value: Bool, _ name: String) {
@@ -337,6 +366,7 @@ final class LauncherPresentationModel: ObservableObject {
             vsync = true
             dynamicResolution = false
             frameRateUncapped = false
+            devMemMode = .gb8
         }
         devPreset = .low
     }
@@ -420,6 +450,7 @@ final class LauncherPresentationModel: ObservableObject {
         return "[dev] Dev tab settings: \(groups)\n"
             + "[dev] Toggles: \(toggles)\n"
             + "[dev] Preset: \(preset)\n"
+            + "[dev] Memory: \(devMemMode.title)\n"
             + "[dev] Switch defaults are Low/0 for every group (stock Switch profile)."
     }
 
@@ -479,6 +510,12 @@ final class LauncherPresentationModel: ObservableObject {
             self.devPreset = preset
         } else {
             self.devPreset = .custom
+        }
+
+        if !ignoreSaved, let savedMem = defaults.string(forKey: Keys.devMemMode), let memMode = DevMemMode(rawValue: savedMem) {
+            self.devMemMode = memMode
+        } else {
+            self.devMemMode = .gb8
         }
 
         let slot = DmLauncherBridge.effectiveAccountSlot(defaults: defaults)
@@ -660,6 +697,10 @@ final class LauncherPresentationModel: ObservableObject {
         setDevEnv("DM_UE_TEXTURE_POOL", devEnv(.texture, ["600", "1200", "1800", "3000", "5000", "7000"]))
         setDevEnv("DM_UE_EMITTER_SPAWN_SCALE", devEnv(.effects, ["0.125", "0.25", "0.5", "1", "1", "1"]))
         setDevEnv("DM_UE_MATERIAL_QUALITY", (scalability[.shading] ?? .low) == .minimum ? "0" : nil)
+        // Memory mode (host budgets, not game settings): 8 GB exports nothing (stock bands + profile
+        // mapping); 12/16 GB raise the app pool and alias region to match (see DevMemMode).
+        setDevEnv("DM_NVN_MEM_MODE", devMemMode == .gb8 ? nil : devMemMode.rawValue)
+        setDevEnv("DM_ALIAS_SIZE", devMemMode.aliasSizeEnv)
         // The host clamps foliage density to 1, so Cinematic exports the Epic density.
         setDevEnv("DM_UE_FOLIAGE_DENSITY_SCALE", devEnv(.foliage, ["0.25", "0.5", "0.5", "1", "1", "1"]))
         setDevEnv("DM_UE_FOLIAGE_LOD_DISTANCE_SCALE", devEnv(.foliage, ["0.375", "0.75", "0.75", "1", "1.5", "2"]))

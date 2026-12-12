@@ -92,7 +92,7 @@ class ImportSeeds(unittest.TestCase):
                               text=True, capture_output=True, check=check)
 
     def git(self, *args, cwd=None):
-        return subprocess.run(['git', '-c', 'user.name=onlyKNT', '-c', 'user.email=onlyKNT@users.noreply.github.com', *args],
+        return subprocess.run(['git', '-c', 'user.name=SchoolOfMagic', '-c', 'user.email=seeds@schoolofmagic.invalid', *args],
                               cwd=cwd or self.repo, env=self.env, text=True, capture_output=True, check=True).stdout.strip()
 
     def init_origin(self):

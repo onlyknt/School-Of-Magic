@@ -101,6 +101,36 @@ int main(void) { @autoreleasepool {
         step("shared object");
     }
 
+    {   // Wave 13N: g_ser_live_gen counts only live-resolution changes (serial_put/tex_put first publications and idle ghost trims bump g_ser_gen alone)
+        uint64_t k = 93101; id a = [NSObject new], b = [NSObject new];
+        uint64_t s0 = atomic_load(&g_ser_gen), l0 = atomic_load(&g_ser_live_gen);
+        serial_put(k, a);   // brand-new serial
+        CHECK(atomic_load(&g_ser_gen) == s0 + 1 && atomic_load(&g_ser_live_gen) == l0, "brand-new serial_put bumps g_ser_gen only (Wave 13N)");
+        serial_put(k, b);   // replacement
+        CHECK(atomic_load(&g_ser_live_gen) == l0 + 1, "replacing a live serial bumps g_ser_live_gen (Wave 13N)");
+        serial_del(k);
+        CHECK(atomic_load(&g_ser_live_gen) == l0 + 2, "removing a live serial bumps g_ser_live_gen (Wave 13N)");
+        uint64_t gk = 93102; id ga = [NSObject new], gb = [NSObject new];
+        tex_put(gk, ga);   // brand-new ghost entry (no live registration)
+        CHECK(atomic_load(&g_ser_live_gen) == l0 + 2, "brand-new ghost tex_put keeps g_ser_live_gen (Wave 13N)");
+        tex_put(gk, gb);   // ghost replacement in place
+        CHECK(atomic_load(&g_ser_live_gen) == l0 + 3, "replacing a ghost entry bumps g_ser_live_gen (Wave 13N)");
+        uint64_t l1 = atomic_load(&g_ser_live_gen);
+        own_epoch();
+        CHECK(atomic_load(&g_ser_live_gen) == l1 + 1, "own_epoch bumps g_ser_live_gen (Wave 13N)");
+        // Wave 13O: the why counters attribute each live firing to its site (put/del/oth/tput/tk/ev/ext)
+        CHECK(atomic_load(&g_live_ser_why[0]) >= 1 && atomic_load(&g_live_ser_why[1]) >= 1 && atomic_load(&g_live_ser_why[3]) >= 1 && atomic_load(&g_live_ser_why[2]) >= 1, "live-ser why counters count put/del/texput/epoch sites (Wave 13O)");
+        { uint64_t w1 = atomic_load(&g_live_ser_why[1]); serial_put(k, a); serial_del(k);
+          CHECK(atomic_load(&g_live_ser_why[0]) >= 1 && atomic_load(&g_live_ser_why[1]) == w1 + 1, "serial_del bumps why[del] only (Wave 13O)"); }
+        {   // Wave 13S: serial_del_prog (program serials: bind_stages ring evictions, prog release/unpin) drops the entry with NO notes at all
+          uint64_t s9 = atomic_load(&g_ser_gen), l9 = atomic_load(&g_ser_live_gen);
+          serial_put(k, a);   // brand-new: plain note only (+1 ser, live still)
+          serial_del_prog(k);
+          CHECK(atomic_load(&g_ser_gen) == s9 + 1 && atomic_load(&g_ser_live_gen) == l9 && !live(k), "serial_del_prog leaves both serial generations untouched (Wave 13S)");
+          step("serial_del_prog"); }
+        step("live gen");
+    }
+
     {   // one object under two serials: held until both go
         id o = [NSObject new]; uint64_t s1 = (1ull << 62) + 93011, s2 = s1 + 1;
         tex_put(s1, o); tex_put(s2, o);

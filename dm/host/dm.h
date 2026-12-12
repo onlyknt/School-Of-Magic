@@ -67,6 +67,15 @@ static inline size_t dm_alias_size_for(int ounce) {
     return alias;
 }
 static inline size_t dm_alias_size(void) { return dm_alias_size_for(0); }
+// Device-RAM class the launcher's Dev tab Memory row chose: 8 (default - the tuned stock eviction/mapping
+// budgets), 12 (raised guardrail bands for ~12 GB devices), 16 (uncapped: console-native app pool, no
+// proactive eviction). Anything else (unset included) is 8. Consumed by hle_svc.c's app pool sizing and
+// nvn_mtl.m's working-set guardrail; static per TU, the env never changes after launch.
+static inline int dm_mem_mode(void) {
+    static int mode = -1;
+    if (mode < 0) { const char *e = getenv("DM_NVN_MEM_MODE"); int m = e && *e ? atoi(e) : 8; mode = m == 12 || m == 16 ? m : 8; }
+    return mode;
+}
 
 typedef struct { uint32_t st_name; uint8_t st_info, st_other; uint16_t st_shndx; uint64_t st_value, st_size; } Elf64_Sym;
 typedef struct { int64_t d_tag; union { uint64_t d_val, d_ptr; } d_un; } Elf64_Dyn;

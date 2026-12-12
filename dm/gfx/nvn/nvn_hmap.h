@@ -97,7 +97,7 @@ static inline void nvn_hm_grow(nvn_hmap *m) {
 }
 // v must not be NULL; returns the old value for the same key (NULL if none)
 static inline void *nvn_hm_put(nvn_hmap *m, const void *k, void *v) {
-    if ((uint64_t)(m->n + 1) * 4 > (uint64_t)m->cap * 3) nvn_hm_grow(m);   // Load factor <= 3/4
+    if ((uint64_t)(m->n + 1) * 2 > (uint64_t)m->cap) nvn_hm_grow(m);   // Wave 13R: load factor <= 1/2 (was 3/4 - nvn_hm_get is the #1/#2 replay leaf hotspot; shorter probe chains, tables are small)
     uint32_t mask = m->cap - 1;
     if (m->klen == 8) {
         uint64_t kk; memcpy(&kk, k, 8);

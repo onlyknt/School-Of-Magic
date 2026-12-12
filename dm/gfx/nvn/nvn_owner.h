@@ -79,6 +79,7 @@ static inline id tex_get_peek(uint64_t k) { return (__bridge id)own_resolve_ref_
 // Changes (each takes g_smu)
 void serial_put(uint64_t k, id o);   // a live serial's object; the one it replaces is dropped
 void serial_del(uint64_t k);         // a live serial's entry goes (a finalize, a program's release); a ghost entry of the serial stays, as a replayed record may still resolve it
+void serial_del_prog(uint64_t k);    // Wave 13S: a PROGRAM serial's entry goes with NO note at all (neither g_ser_gen ring nor g_ser_live_gen): prog serials never name a texture resolution (ser_sync finds no treg IDs for them), so noting them only stormed rgen (bind_stages' 64-slot ring evictions + prog release/unpin, ~500/f in Hogwarts)
 id own_ext_take(uint64_t k);         // an external texture's live entry (2^62 and up) goes and its object comes back to the caller, unretired (nil: none)
 void tex_put(uint64_t k, id o);      // a texture serial's object: live table for a live texture object or an external texture, else the ghost table (its use stamped)
 void own_ghost_trim(void);           // a submission's commit: idle ghost entries past NGHOST go, GHOST_TRIM at most
@@ -160,6 +161,19 @@ enum { SER_LOG = 4096 };   // notes kept by generation: a cache further behind r
 extern _Atomic uint64_t g_ser_gen;
 void own_note(uint64_t serial);                                  // what serial stands for changed (the replay layer: a packaged texture's upload replaced); +1
 void own_epoch(void);                                            // a change no one serial names (an upload lost); +1
+// Wave 13N: g_ser_live_gen counts only the subset of those changes a live arg block can stale: a serial that
+// already resolved to an object is replaced or removed, an alias entry a resolution may name is evicted or
+// taken over, a pin's object swapped, or an epoch (unknown serials) - never a brand-new serial's first
+// publication and never an idle ghost trim (ghost_del_locked). nvn_mtl.m's args_sync_dirty gates RID arg
+// blocks on it instead of g_ser_gen (~380 fresh texture creations a frame in Hogwarts Legacy were dropping
+// every RID shader's block); every other g_ser_gen reader (ser_sync, treg, htab, pool tables) is unchanged.
+extern _Atomic uint64_t g_ser_live_gen;
+void own_note_live(uint64_t serial);                             // own_note + g_ser_live_gen +1 (a live resolution changed)
+// Wave 13O: g_live_ser_why[i] counts own_note_live/own_epoch firings by site (0 serial_put replace, 1 live_del,
+// 2 epoch/other (own_epoch + external own_note_live), 3 tex_put replace, 4 alias takeover, 5 alias idle
+// evict, 6 own_ext_take), so the replay log names which live-resolution churn still trips rgen. Relaxed
+// atomics, bumped unconditionally (own_note_live already takes g_snote_lk; ~hundreds per frame at most).
+extern _Atomic uint64_t g_live_ser_why[7];
 int own_note_at(uint64_t gen, uint64_t *serial);                 // the serial noted at generation gen (0 for a change that touches no one serial's texture, a takeover): 1; 0 when that
                                                                  // change made no note (own_epoch) or the log has been overwritten since: the reader rebuilds whole
 

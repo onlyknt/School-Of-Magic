@@ -256,6 +256,26 @@ static uint64_t guest_host_margin(uint64_t pool) {
     const char *h = getenv("DM_GUEST_FILE_HOST");
     return h && *h ? env_size("DM_GUEST_FILE_HOST", 0, 0x100000) : pool * GUEST_HOST_PCT / 100;
 }
+// The application pool this run reports (QueryMemoryInfo total, the SetHeapSize cap, the guest-file and alias
+// accounting all read it): the profile's app_pool at DM_NVN_MEM_MODE=8 (the tuned stock budgets - Hogwarts
+// Legacy's profile lowers Switch 2's native 9 GiB to 4 GiB for 8 GB iOS); +2 GiB at 12 (a ~12 GB device with
+// ~8 GB free); the console-native pool at 16 (9 GiB on Switch 2, +4 GiB elsewhere), capped at 9 GiB. The
+// launcher's Dev tab Memory row exports the mode (and a matching DM_ALIAS_SIZE so the pool fits the alias
+// region); the guest-file tier above keeps a raised pool's pages off RAM under pressure.
+static uint64_t app_pool_bytes(void) {
+    static uint64_t pool;
+    if (!pool) {
+        uint64_t base = DM_GAME_APP_POOL;
+        switch (dm_mem_mode()) {
+            case 12: pool = base + (2ull << 30); break;
+            case 16: pool = dm_sdk_ounce() ? (9ull << 30) : base + (4ull << 30); break;
+            default: pool = base; break;
+        }
+        if (pool > (9ull << 30)) pool = 9ull << 30;
+        LOG("[mem] app pool %llu MiB (profile %llu MiB, DM_NVN_MEM_MODE=%d)", (unsigned long long)(pool >> 20), (unsigned long long)(base >> 20), dm_mem_mode());
+    }
+    return pool;
+}
 // Whether the guest goes in files: DM_GUEST_FILE when it is set, otherwise when the game's memory pool and the host's margin (guest_host_margin) do not fit the room to the memory limit
 // (room 0: no limit known, as on the Mac)
 static int guest_file_wanted(const char *e, uint64_t pool, uint64_t host, uint64_t room) { return e && *e ? atoi(e) > 0 : room && pool + host > room; }
@@ -326,13 +346,14 @@ static int guest_files_map(const char *dir, size_t chunk, int n, struct statfs *
 }
 static void guest_file_init(void) {
     const double G = 1073741824.0; const char *e = getenv("DM_GUEST_FILE"), *d = getenv("DM_GUEST_FILE_DIR"), *mf = getenv("DM_GUEST_FILE_MIN_FREE");
+    uint64_t pool = app_pool_bytes();
 #if TARGET_OS_IPHONE
-    uint64_t room = os_proc_available_memory(), host = guest_host_margin(DM_GAME_APP_POOL);
-    int want = guest_file_wanted(e, DM_GAME_APP_POOL, host, room);
-    LOG("[mem] guest memory: memory pool %.2f GB and the host's margin %.2f GB (%s), room to the memory limit %.2f GB, DM_GUEST_FILE %s: %s", DM_GAME_APP_POOL / G, host / G,
+    uint64_t room = os_proc_available_memory(), host = guest_host_margin(pool);
+    int want = guest_file_wanted(e, pool, host, room);
+    LOG("[mem] guest memory: memory pool %.2f GB and the host's margin %.2f GB (%s), room to the memory limit %.2f GB, DM_GUEST_FILE %s: %s", pool / G, host / G,
         getenv("DM_GUEST_FILE_HOST") && *getenv("DM_GUEST_FILE_HOST") ? "DM_GUEST_FILE_HOST" : "half the pool", room / G, e && *e ? e : "unset", want ? "in files" : "anonymous");
 #else
-    int want = guest_file_wanted(e, DM_GAME_APP_POOL, guest_host_margin(DM_GAME_APP_POOL), 0);   // no limit known: only the switch
+    int want = guest_file_wanted(e, pool, guest_host_margin(pool), 0);   // no limit known: only the switch
 #endif
     if (!want) return;
     g_gf_min_free = mf && *mf ? env_size("DM_GUEST_FILE_MIN_FREE", 0, 0x100000) : (uint64_t)2 << 30;
@@ -349,8 +370,8 @@ static void guest_file_init(void) {
     LOG("[mem] guest memory: %d files of %.2f GB in %s (unlinked, sparse, shared), %.2f GB in all, on the %s volume, %.1f GB free on it (%.1f with what the system can purge); holes punched where the game gives memory back: %s",
         n, chunk / G, dir, g_reserve / G, fs.f_fstypename, avail / G, imp / G, g_gf_punch ? "on" : "off (DM_GUEST_FILE_PUNCH=0)");
     // The files take up to what the game touches, at most about its memory pool while what it gives back is punched out
-    if (g_gf_min_free && most < DM_GAME_APP_POOL + g_gf_min_free)
-        LOG("[RED] [mem] guest file: the files may take up to the memory pool, %.1f GB, and %.1f GB is free: the game is stopped if under %.1f GB is left", DM_GAME_APP_POOL / G, most / G, g_gf_min_free / G);
+    if (g_gf_min_free && most < pool + g_gf_min_free)
+        LOG("[RED] [mem] guest file: the files may take up to the memory pool, %.1f GB, and %.1f GB is free: the game is stopped if under %.1f GB is left", pool / G, most / G, g_gf_min_free / G);
     if (strcmp(fs.f_fstypename, "apfs") || !(fs.f_flags & MNT_LOCAL)) LOG("[RED] [mem] guest file: not on a local APFS volume, where it may not be sparse, or be slow");
 }
 
@@ -463,7 +484,7 @@ static void mem_init(void) {
 // and hands the whole block to its own StandardAllocator (main+0x32137a0) -- so heap size = pool − image footprint, it has only as much as the host reports.
 // Previously 3 GB was reported here and SetHeapSize never failed: the heap was about 150 MB smaller than on the real device, at the run entry peak the main heap had only about 18 MB left, and under high local load a timing shift made a 128 KB request return null,
 // which the guest writes to without a null check (CRASH main+0x1b36138, re-verified after merge with inv_tap).
-#define APP_POOL DM_GAME_APP_POOL   // game profile app_pool (Mario 0xCD500000)
+#define APP_POOL (app_pool_bytes())   // game profile app_pool (Mario 0xCD500000), raised per DM_NVN_MEM_MODE (app_pool_bytes above)
 // Giant bss (modules with the patch area before the base, patch_nso.py FAR): the image bytes beyond the file part. Used memory was reported as "heap + 64 MB", where the 64 MB covers ordinary modules' code and data (Mario's two modules are about 74 MB together,
 // and the heap it opens = pool − 64 MB − 1.75 GB virtual address memory − 1 MB = 0x5be00000, as on hardware); Metroid Dread's main has about 1.8 GB of bss, the engine's static heap, which the Switch counts as used;
 // without it the game asks for pool − 64 MB = 3.15 GB of heap

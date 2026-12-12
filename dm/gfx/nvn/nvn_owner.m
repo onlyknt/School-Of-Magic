@@ -17,6 +17,7 @@ pthread_mutex_t g_smu = PTHREAD_MUTEX_INITIALIZER;
 // pool tables (pool_walk, img_pool_gpu): a change with no note (own_epoch: an upgrade, a pool's shared textures dropped, an upload lost) or one the ring has overwritten leaves its
 // generation absent, sending every texture ID down the slow path or rebuilding the pool table whole. Under g_snote_lk (taken under g_smu or alone, never the other way)
 _Atomic uint64_t g_ser_gen = 1;
+_Atomic uint64_t g_ser_live_gen = 1;   // Wave 13N: only live-resolution changes (see nvn_owner.h); own_note_live/own_epoch bump it
 static os_unfair_lock g_snote_lk = OS_UNFAIR_LOCK_INIT;
 typedef struct { uint64_t gen, serial; } ser_lnote;
 static ser_lnote g_ser_log[SER_LOG];
@@ -25,7 +26,16 @@ void own_note(uint64_t serial) {
     uint64_t g = atomic_fetch_add(&g_ser_gen, 1) + 1; g_ser_log[g % SER_LOG] = (ser_lnote){g, serial};
     os_unfair_lock_unlock(&g_snote_lk);
 }
-void own_epoch(void) { atomic_fetch_add(&g_ser_gen, 1); }
+_Atomic uint64_t g_live_ser_why[7];   // Wave 13O: own_note_live/own_epoch firings by site (see nvn_owner.h)
+static void own_note_live_w(uint64_t serial, int why) {
+    os_unfair_lock_lock(&g_snote_lk);
+    uint64_t g = atomic_fetch_add(&g_ser_gen, 1) + 1; g_ser_log[g % SER_LOG] = (ser_lnote){g, serial};
+    atomic_fetch_add_explicit(&g_ser_live_gen, 1, memory_order_relaxed);
+    atomic_fetch_add_explicit(&g_live_ser_why[why], 1, memory_order_relaxed);
+    os_unfair_lock_unlock(&g_snote_lk);
+}
+void own_note_live(uint64_t serial) { own_note_live_w(serial, 2); }   // Wave 13O: external callers (bucket 2: epoch/other)
+void own_epoch(void) { atomic_fetch_add(&g_ser_gen, 1); atomic_fetch_add_explicit(&g_ser_live_gen, 1, memory_order_relaxed); atomic_fetch_add_explicit(&g_live_ser_why[2], 1, memory_order_relaxed); }   // Wave 13N: an unnamed change may rename a live resolution; Wave 13O: bucket 2
 int own_note_at(uint64_t gen, uint64_t *serial) {
     os_unfair_lock_lock(&g_snote_lk); const ser_lnote *sn = &g_ser_log[gen % SER_LOG]; int known = sn->gen == gen; if (known) *serial = sn->serial; os_unfair_lock_unlock(&g_snote_lk);
     return known;
@@ -300,7 +310,7 @@ static uint32_t alias_take_over(const alias_key *nk, uint64_t now) {
     }
     for (uint32_t j = 0; j < n; j++) alias_del(&ks[j]);
     if (ks != stack_ks) free(ks);
-    if (n) { atomic_fetch_add_explicit(&g_alias_takeover_gen, 1, memory_order_release); own_note(0); g_alias_taken += n; }
+    if (n) { atomic_fetch_add_explicit(&g_alias_takeover_gen, 1, memory_order_release); own_note_live_w(0, 4); g_alias_taken += n; }   // Wave 13N: evicted entries may be what a live/ghost resolution named; Wave 13O: bucket takeover
     return n;
 }
 uint32_t own_alias_take_over_locked(const alias_key *k) { return alias_take_over(k, own_hook_submission()); }
@@ -320,15 +330,21 @@ static void prog_retired_clear_unpinned(uint64_t serial);
 const void *own_live_ref_locked(uint64_t k) { return nvn_hm_get(&g_by_serial, &k); }
 const void *own_live_ref(uint64_t k) { pthread_mutex_lock(&g_smu); const void *o = nvn_hm_get(&g_by_serial, &k); pthread_mutex_unlock(&g_smu); return o; }
 void serial_put(uint64_t k, id o) {
-    pthread_mutex_lock(&g_smu); id old = hm_get_id(&g_by_serial, &k); if (old) { held_add((__bridge void *)old, -1); obj_drop(old); } hm_put_id(&g_by_serial, &k, o); held_add((__bridge void *)o, 1); own_note(k); pthread_mutex_unlock(&g_smu);
+    pthread_mutex_lock(&g_smu); id old = hm_get_id(&g_by_serial, &k); if (old) { held_add((__bridge void *)old, -1); obj_drop(old); } hm_put_id(&g_by_serial, &k, o); held_add((__bridge void *)o, 1); if (old) own_note_live_w(k, 0); else own_note(k); pthread_mutex_unlock(&g_smu);   // Wave 13N: a brand-new serial's first publication stales no live block; Wave 13O: bucket put
     prog_retired_clear_unpinned(k);
 }
-static void live_del_locked(uint64_t k) { id old = hm_get_id(&g_by_serial, &k); if (old) { held_add((__bridge void *)old, -1); obj_drop(old); hm_del_id(&g_by_serial, &k); own_note(k); } }   // nothing to drop: the texture
+static void live_del_locked_opt(uint64_t k, int quiet) { id old = hm_get_id(&g_by_serial, &k); if (old) { held_add((__bridge void *)old, -1); obj_drop(old); hm_del_id(&g_by_serial, &k);
+        if (quiet) return;   // Wave 13S: program serials (serial_del_prog) - no ring note, no live bump (see nvn_owner.h)
+        // Wave 13S: if the ghost table or a pin already holds the IDENTICAL object, own_resolve_ref(k) returns the same pointer (same RID) after the delete - no live resolution changed, plain note only (finalize paths that ghost-put first were double-bumping del+texput)
+        id g = hm_get_id(&g_ghost, &k); tex_pin *pin = nvn_hm_get(&g_tex_pins, &k);
+        if (g == old || (pin && (__bridge id)pin->object == old)) own_note(k); else own_note_live_w(k, 1); } }   // nothing to drop: the texture (Wave 13N: a live resolution went; Wave 13O: bucket del)
+static void live_del_locked(uint64_t k) { live_del_locked_opt(k, 0); }
 void serial_del(uint64_t k) { pthread_mutex_lock(&g_smu); live_del_locked(k); pthread_mutex_unlock(&g_smu); }
+void serial_del_prog(uint64_t k) { pthread_mutex_lock(&g_smu); live_del_locked_opt(k, 1); pthread_mutex_unlock(&g_smu); }   // Wave 13S
 id own_ext_take(uint64_t k) {   // not retired through the deferred-release queue, which only NVN submissions drain: the present path retires it (mtl_ext_tex_release)
     pthread_mutex_lock(&g_smu);
     void *v = nvn_hm_del(&g_by_serial, &k); id o = v ? CFBridgingRelease(v) : nil;
-    if (o) { held_add((__bridge void *)o, -1); own_note(k); }
+    if (o) { held_add((__bridge void *)o, -1); own_note_live_w(k, 6); }   // Wave 13N: a live resolution went; Wave 13O: bucket ext
     pthread_mutex_unlock(&g_smu);
     return o;
 }
@@ -399,7 +415,7 @@ static void ghost_used(uint64_t k) {   // a lookup or a put of k's ghost entry: 
 static void ghost_del_locked(uint64_t k) {   // k's ghost entry goes with its place in the list; the serial resolves anew (a note)
     ghost_use *u = nvn_hm_del(&g_ghost_use, &k); if (u) { use_unlink(u); free(u); }
     id old = hm_get_id(&g_ghost, &k); if (!old) return;
-    ghost_held_add((__bridge void *)old, -1); obj_drop(old); hm_del_id(&g_ghost, &k); own_note(k);
+    ghost_held_add((__bridge void *)old, -1); obj_drop(old); hm_del_id(&g_ghost, &k); own_note(k);   // Wave 13N: plain note, no live bump - the callers are the idle ghost trim (entries idle past the threshold cannot be in this submission's blocks) and renames/drops whose live side notes live itself
 }
 // Idle entries past NGHOST go, least recently used first, at most `budget` of them; the first entry in use ends the walk (every one after it was used later).
 // Past 1,536 entries (a transition spike: 7,000+ ghosts in Hogwarts Legacy, locking at the cap every
@@ -442,7 +458,13 @@ static void tex_put_locked(uint64_t k, id o) {   // serials from 2^62 up are ext
     if (old) count_add(m == &g_by_serial ? &g_by_serial_held : &g_ghost_held, (__bridge void *)old, -1);
     if (old) obj_drop(old);
     else if (m == &g_ghost) g_ghost_puts++;
-    hm_put_id(m, &k, o); tex_pin *pin = nvn_hm_get(&g_tex_pins, &k); if (pin) tex_pin_set(pin, o); own_note(k);
+    // Wave 13N: live only when this publication replaces a resolution something may hold - an entry in the
+    // table written, an entry in the other table (a ghost becoming live or the reverse), or a pin whose
+    // object the tex_pin_set below swaps. A brand-new serial's first put (Hogwarts Legacy creates ~380 a
+    // frame) cannot be named by any encoded block and keeps g_ser_live_gen still.
+    tex_pin *pin = nvn_hm_get(&g_tex_pins, &k);
+    int livechg = old != nil || (pin && pin->object) || nvn_hm_get(m == &g_by_serial ? &g_ghost : &g_by_serial, &k) != NULL;
+    hm_put_id(m, &k, o); if (pin) tex_pin_set(pin, o); if (livechg) own_note_live_w(k, 3); else own_note(k);   // Wave 13O: bucket texput
     count_add(m == &g_by_serial ? &g_by_serial_held : &g_ghost_held, (__bridge void *)o, 1);
     if (m == &g_ghost) { ghost_used(k); ghost_trim(g_ghost.n > 2048 ? 32 : 2); }   // two per put normally; a transition/outdoor spike (225 puts/frame, 4,886 ghosts) drains 32 per put so the backlog clears in seconds, not minutes (Wave 11)
 }
@@ -708,7 +730,7 @@ static uint32_t own_alias_evict_idle_locked_impl(uint64_t sub, uint64_t idle_sub
     if (!n) { if (pv_seen) CFRelease(pv_seen); if (pv != stack_pv) free(pv); if (bytes_out) *bytes_out = 0; return 0; }
     for (uint32_t j = 0; j < n; j++) alias_del(&ks[j]);
     if (ks != stack_ks) free(ks);
-    atomic_fetch_add_explicit(&g_alias_takeover_gen, 1, memory_order_release); own_note(0); g_alias_evicted += n;
+    atomic_fetch_add_explicit(&g_alias_takeover_gen, 1, memory_order_release); own_note_live_w(0, 5); g_alias_evicted += n;   // Wave 13N: evicted entries may be what a live/ghost resolution named; Wave 13O: bucket evict
     if (bytes_out) {
         uint64_t freed = 0;
         if (npv) {
@@ -877,7 +899,7 @@ void mtl_prog_release(prog_t *p) {
     prog_pin *pin = nvn_hm_get(&g_prog_pins, &p->serial);
     if (pin) pin->retired = 1;
     os_unfair_lock_unlock(&g_prog_pin_lk);
-    if (!pin) serial_del(p->serial);
+    if (!pin) serial_del_prog(p->serial);   // Wave 13S: program serial - no ser notes (see serial_del_prog)
 }
 void mtl_prog_unpin(prog_t *p) {
     os_unfair_lock_lock(&g_prog_pin_lk);
@@ -885,7 +907,7 @@ void mtl_prog_unpin(prog_t *p) {
     if (!pin || --pin->refs) { os_unfair_lock_unlock(&g_prog_pin_lk); return; }
     nvn_hm_del(&g_prog_pins, &p->serial);
     os_unfair_lock_unlock(&g_prog_pin_lk);
-    if (pin->retired) serial_del(p->serial);
+    if (pin->retired) serial_del_prog(p->serial);   // Wave 13S: program serial - no ser notes
     free(pin);
 }
 void own_prog_pin(uint64_t serial) {

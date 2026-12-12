@@ -3057,7 +3057,8 @@ static void rt_init(rt_thr *t, const char *name, int acq, uint64_t tid) {   // o
     atomic_store(&t->frames, 0); atomic_store(&t->demoted, 0); atomic_store(&t->cpu_ns, 0); atomic_store(&t->cycles, 0); atomic_store(&t->ready, 1);
 }
 static uint64_t rt_self_tid(void) { uint64_t id = 0; pthread_threadid_np(NULL, &id); return id; }
-static int rt_allowed(const rt_thr *t) { return rt_on() && (t->acq || (rt_frame_on() && (!t->enc || rt_encode_on()))); }
+static int rt_acq_on(void) { static int v = -1; if (v < 0) { const char *e = getenv("DM_RT_ACQ"); v = !(e && !strcmp(e, "0")); } return v; }   // Wave 13S: `0` keeps the acquire thread off the priority-97 policy too (zero-rebuild A/B against RT oversubscription: acq 24 ms + replay 15 ms declared on a 39 ms period clamped replay clocks)
+static int rt_allowed(const rt_thr *t) { return rt_on() && ((t->acq && rt_acq_on()) || (!t->acq && rt_frame_on() && (!t->enc || rt_encode_on()))); }
 static rt_thr *rt_register(const char *name, int acq) {   // on the thread itself
     int i = atomic_fetch_add(&g_rtt_n, 1); if (i >= RT_THREADS) { atomic_fetch_sub(&g_rtt_n, 1); return NULL; }
     rt_thr *t = &g_rtt[i]; rt_init(t, name, acq, rt_self_tid());

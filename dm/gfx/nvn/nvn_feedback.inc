@@ -100,7 +100,7 @@ static uint64_t tf_prepare(NvShader *vs, uint64_t source_count, uint64_t order, 
 }
 static void tf_note(NvShader *vs) {
     for(int b=0;b<4;b++)if(vs->tf_stride[b])pend_add(S.tf[b].addr,S.tf[b].size,4);
-    args_dirty_all();g_enc_pso=nil;g_enc_dss=nil;g_ed.ok=0;g_wr_epoch++;g_mdx_epoch++;
+    args_dirty_all_tag(GG_HOST); g_enc_pso=nil;g_enc_dss=nil;g_ed.ok=0;g_wr_epoch++;g_mdx_epoch++;   // Wave 13M tag
 }
 // An array capture whose state the CPU knows: tf_prepare's arithmetic (dm/gfx/msl/tf.metal) done here. 0: a capture buffer is unbound or outside its pool
 static int tf_job_cpu(NvShader *vs, uint32_t count, uint32_t primitive, const p_draw *dw, nvn_tf_job *j, uint64_t dst[4]) {
@@ -197,7 +197,7 @@ static void tf_draw(NvProg *pr,const p_draw *dw,const p_draw_idx *di) {
     id<MTL4RenderCommandEncoder> en=g_tf_enc;enc_r_pso(en,ps);
     {int bad=bind_vbufs(en,&vs->rf,dw,NULL);if(bad>=0){RED_ONCE(158,"vertex stream %d's buffer %#llx is in no memory pool; draw skipped",bad,(unsigned long long)S.vbuf[bad].address);tf_pass_end();return;}}
     vconv_bind(en,vs,1,dw,NULL);
-    args_dirty_all();encode_args(en,vs,0,1);enc_r_vbuf(en,14,job);
+    args_dirty_all_tag(GG_HOST); encode_args(en,vs,0,1);enc_r_vbuf(en,14,job);   // Wave 13M tag
     for(int b=0;b<4;b++)if(vs->tf_stride[b])enc_r_vbuf(en,TF_SLOT+b,dst[b]);
     enc_r_draw_instanced(en,MTLPrimitiveTypePoint,dw->first,dw->count,instances,dw->base_instance);
     if(cpu){for(int k=0;k<nw;k++){g_tf_w[g_tf_nw].lo=wl[k];g_tf_w[g_tf_nw].hi=wh[k];g_tf_nw++;}   // what later captures of this pass must wait for (tf_order)
@@ -212,7 +212,7 @@ static void tf_geometry(NvShader *reader,uint64_t indices,uint64_t args,uint32_t
     uint64_t dst[4]={0};uint64_t job=tf_prepare(reader,args,indices,0,primitive,0,0,base_instance,dst);if(!job)return;
     tf_pass_end();
     MTL4RenderPassDescriptor *rd=[MTL4RenderPassDescriptor new];rd.renderTargetWidth=rd.renderTargetHeight=rd.defaultRasterSampleCount=1;
-    id<MTL4RenderCommandEncoder> en=enc_r_begin(rd);enc_r_pso(en,ps);args_dirty_all();encode_args(en,reader,0,1);enc_r_vbuf(en,14,job);
+    id<MTL4RenderCommandEncoder> en=enc_r_begin(rd);enc_r_pso(en,ps);args_dirty_all_tag(GG_HOST); encode_args(en,reader,0,1);enc_r_vbuf(en,14,job);   // Wave 13M tag
     for(int b=0;b<4;b++)if(reader->tf_stride[b])enc_r_vbuf(en,TF_SLOT+b,dst[b]);
     enc_r_draw_indirect(en,MTLPrimitiveTypePoint,job+16);enc_r_end(en);tf_note(reader);
 }

@@ -33,7 +33,7 @@ STAGES = {'vertex': '0', 'pixel': '1', 'geometry': '2', 'hull': '3', 'domain': '
           'compute': '5', 'task': '36', 'mesh': '47'}  # NVN2 task and mesh can use guest or host stage numbers.
 HEADER = '# Prewarm seed list (shipped in the app, next to shader_map.tsv). See docs/development.md#prewarm-lists.\n'
 FILTERED_HEADER = '# prewarm-filtered-v1'
-IDENTITY = ('-c', 'user.name=onlyKNT', '-c', 'user.email=onlyKNT@users.noreply.github.com')
+IDENTITY = ('-c', 'user.name=SchoolOfMagic', '-c', 'user.email=seeds@schoolofmagic.invalid')  # bot identity for seed commits, independent of the runner's git config
 GEOMETRY_TABLES = ('geo_pairs.tsv', 'geo_mesh.tsv')
 
 

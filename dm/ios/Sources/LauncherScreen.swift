@@ -429,6 +429,18 @@ private struct DevPanel: View {
                 }
 
                 SettingsCard {
+                    DevSectionLabel("Memory")
+
+                    SettingRow(icon: "memory", title: "Memory mode") {
+                        SegmentedControl(
+                            values: DevMemMode.allCases,
+                            selection: $model.devMemMode,
+                            accessibilityLabel: "Memory mode"
+                        ) { $0.title }
+                    }
+                }
+
+                SettingsCard {
                     DevSectionLabel("Scalability")
 
                     ForEach(Array(ScalabilityGroup.allCases.enumerated()), id: \.element.id) { index, group in

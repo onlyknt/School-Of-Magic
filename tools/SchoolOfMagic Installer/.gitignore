@@ -1,0 +1,5 @@
+.build-module/
+.build-tests/
+School Of Magic Installer.app/
+.DS_Store
+*.zip

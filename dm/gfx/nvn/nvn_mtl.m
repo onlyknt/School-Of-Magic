@@ -530,7 +530,7 @@ static _Atomic uint64_t g_up_slot_mtlcommit_ns[UP_ALLOC_SLOTS];   // Wave 9: sta
 // Ends a Metal 4 command buffer, naming the residency sets first (see res_name). A recorded one (DM_NVN_ENC_THREAD) records its end, and the encode thread names them at RO_CB_END.
 // Nothing else calls endCommandBuffer (dm/tools/tests/test_residency_naming.py)
 static void cb_end(id cb, id<MTLResidencySet> also) {
-    if (![cb isKindOfClass:[DmRecCB class]]) res_name(cb, also);
+    if (!rec_is_rec_cb(cb)) res_name(cb, also);   // Wave 13S: cached-class check (nvn_rec.h)
     [(id<MTL4CommandBuffer>)cb endCommandBuffer];
 }
 // A classic command buffer on g_q, the sets named (nothing else calls commandBuffer on g_q: the same test)
@@ -798,7 +798,7 @@ static void fam_set_valid(NvImageHeap *o, uint64_t wh) {
     if (prev == wh) return;
     atomic_store_explicit(&o->valid_wh, wh, memory_order_release);
     atomic_fetch_add_explicit(&g_fam_valid_gen, 1, memory_order_release);
-    args_dirty_all();
+    args_dirty_all();   // Wave 13M: untagged - this site predates the GG_ tags' declarations (rare path)
     os_unfair_lock_lock(&o->pool_lk);
     if (!o->npool_sers) { os_unfair_lock_unlock(&o->pool_lk); return; }
     uint64_t stack_s[32], *sers = stack_s; uint32_t ns = 0, cap = 32;
@@ -822,7 +822,7 @@ static void fam_set_valid(NvImageHeap *o, uint64_t wh) {
     o->npool_sers = keep;
     os_unfair_lock_unlock(&g_treg_ser_lk);
     os_unfair_lock_unlock(&o->pool_lk);
-    for (uint32_t i = 0; i < ns; i++) own_note(sers[i]);
+    for (uint32_t i = 0; i < ns; i++) own_note_live(sers[i]);   // Wave 13N: these serials left the pool's registrations - a live resolution changed
     if (sers != stack_s) free(sers);
 }
 static inline void fam_mark_valid(id<MTLTexture> t) {
@@ -2975,7 +2975,9 @@ static int view_pool_on(void) {
 // aligned increments race, ticks are lost, percentages stay indicative). Reported every 300
 // presented frames from tsummary (hle_nvn.c) via mtl_rprof_report; frames are the presented-frame
 // delta since the last report, since submissions per frame vary (~19-30).
-enum { GG_OTHER, GG_REGSEEN, GG_DRAIN, GG_PASS, GG_FB, GG_GEO, GG_POOLBASE, GG_PROG, GG_N };   // Wave 13L: which caller dirtied a stage's generic generation last
+enum { GG_OTHER, GG_REGSEEN, GG_DRAIN, GG_PASS, GG_FB, GG_GEO, GG_POOLBASE, GG_PROG, GG_POOL, GG_SPARSE, GG_HOST, GG_N };   // Wave 13L: which caller dirtied a stage's generic generation last; Wave 13M: pool/sparse (args_sync_dirty split) + host-internal-kernel dirties
+enum { GGP_RESET, GGP_QACT, GGP_FORGET, GGP_RESTORE, GGP_N };   // Wave 13Q: GG_PROG dirty by site (state_reset / queue activate / prog forget / other state_restore_caches callers such as the geometry walks)
+enum { SCP_SUB, SCP_EPOCH, SCP_NPEND, SCP_UBD, SCP_FB, SCP_RW, SCP_DRV0, SCP_BINST, SCP_N };   // Wave 13S: args_scope_ok failure buckets (sub/epoch/npend/ubd/fb/rw/drv0/binst)
 static uint8_t g_ggen_tag[NVN_RESOURCE_STAGES], g_ggen_tag_next;
 typedef struct {
     uint64_t total_ticks;
@@ -2994,8 +2996,14 @@ typedef struct {
     uint64_t arg_patch;          // encode_args_patch_cb hits (Wave 13I, incl. widened route)
     uint64_t arg_mgen, arg_mpass, arg_mpgen, arg_mugen, arg_mother;   // Wave 13I: fast-path miss buckets
     uint64_t arg_mgen_st[NVN_RESOURCE_STAGES], arg_mpass_new, arg_mpass_same;   // Wave 13J: mgen by stage, scope misses by pass age
-    uint64_t arg_mgen_why[6];   // Wave 13K: mgen by cause (0 generic, 1 TEX, 2 SAMP, 3 SSBO, 4 IMG); Wave 13L: 5 push-constant
+    uint64_t arg_mgen_why[7];   // Wave 13K: mgen by cause (0 generic, 1 TEX, 2 SAMP, 3 SSBO, 4 IMG); Wave 13L: 5 push-constant; Wave 13M: 6 rgen (reg/dirty/ser split, RID shaders only)
     uint64_t arg_ggen_tag[GG_N];   // Wave 13L: generic misses by dirtying caller (last tag per stage)
+    uint64_t arg_rgen_why[3];   // Wave 13M: args_sync_dirty reg/dirty/ser firings (what still misses RID shaders after the split)
+    uint64_t arg_patch_tx, arg_patch_sb, arg_patch_ht, arg_patch_tu, arg_rgen_reval, arg_mgen_thi;   // Wave 13M: encode_args_patch hits by patched class; TEX misses tripped by ab_tex_hi (dynamic/out-of-mask reads) vs per-slot; Wave 13Q: ht = TEXH/SAMPH/UBOP UBO re-resolves; Wave 13S: tu = TEXU re-resolves, rgen_reval = ser-only zero-copy revalidations
+    uint64_t arg_gg_prog_why[GGP_N];   // Wave 13Q: GG_PROG dirties by site (reset/qact/forget/restore)
+    uint64_t arg_thi_why[4], arg_patch_bail[11];   // Wave 13N: ab_tex_hi builds by cause (reg>=NTEX/TEXD/TEXA/SAMPD) and encode_args_patch bails by gate; Wave 13O: bails split (0 scope, 1 noncb, 2 border, 3 other, 4 kind, 5 thi, 6 tex_miss, 7 tbuf_miss, 8 ssbo_miss, 9 sblen_sparse); Wave 13R: 10 sblen split from 2, border block proven sampler-only (Case A)
+    uint64_t arg_noncb_why[5];   // Wave 13R: hard_clean failures by kind (texu/sampu/tbufu/sbufu/imgu)
+    uint64_t arg_scope_why[8];   // Wave 13S: args_scope_ok failures (sub/epoch/npend/ubd/fb/rw/drv0/binst)
     uint64_t mdi_wait_ticks, mdi_wait_n;   // Wave 13I: mdi_wait() brackets (inside draw_state)
     uint64_t geo_ticks, prep_ticks;        // Wave 13I: geo_draw / prepare-bundle brackets (inside draw_state)
     uint64_t sub_t0;
@@ -3115,19 +3123,36 @@ __attribute__((cold, noinline)) void mtl_rprof_report(uint64_t frame_no) {
              (unsigned long long)g_rprof.arg_fast, (unsigned long long)g_rprof.arg_slow, (unsigned long long)g_rprof.arg_patch,
              (unsigned long long)g_rprof.arg_mgen, (unsigned long long)g_rprof.arg_mpass, (unsigned long long)g_rprof.arg_mpgen,
              (unsigned long long)g_rprof.arg_mugen, (unsigned long long)g_rprof.arg_mother);
-         MLOG("replay draw_state split (%llu f): mdi_w %.2f ms (%llu waits) | geo %.2f | prep %.2f | mgen st0/st1/st5 %llu/%llu/%llu | scope newpass/samepass %llu/%llu",   // Wave 13J: per-stage mgen + pass-age scope split
+         MLOG("replay draw_state split (%llu f): mdi_w %.2f ms (%llu waits) | geo %.2f | prep %.2f | mgen st0/st1/st5 %llu/%llu/%llu | scope newpass/samepass %llu/%llu | scope_why sub/epo/npe/ubd/fb/rw/drv/bin %llu/%llu/%llu/%llu/%llu/%llu/%llu/%llu",   // Wave 13J: per-stage mgen + pass-age scope split; Wave 13S: scope_why
               (unsigned long long)frames, (double)g_rprof.mdi_wait_ticks * inv_f, (unsigned long long)g_rprof.mdi_wait_n,
               (double)g_rprof.geo_ticks * inv_f, (double)g_rprof.prep_ticks * inv_f,
               (unsigned long long)g_rprof.arg_mgen_st[0], (unsigned long long)g_rprof.arg_mgen_st[1], (unsigned long long)g_rprof.arg_mgen_st[5],
-              (unsigned long long)g_rprof.arg_mpass_new, (unsigned long long)g_rprof.arg_mpass_same);
-         MLOG("replay mgen why (%llu f): ggen/t/s/sb/im/push %llu/%llu/%llu/%llu/%llu/%llu",   // Wave 13K/13L
+              (unsigned long long)g_rprof.arg_mpass_new, (unsigned long long)g_rprof.arg_mpass_same,
+              (unsigned long long)g_rprof.arg_scope_why[SCP_SUB], (unsigned long long)g_rprof.arg_scope_why[SCP_EPOCH], (unsigned long long)g_rprof.arg_scope_why[SCP_NPEND], (unsigned long long)g_rprof.arg_scope_why[SCP_UBD],
+              (unsigned long long)g_rprof.arg_scope_why[SCP_FB], (unsigned long long)g_rprof.arg_scope_why[SCP_RW], (unsigned long long)g_rprof.arg_scope_why[SCP_DRV0], (unsigned long long)g_rprof.arg_scope_why[SCP_BINST]);
+         MLOG("replay mgen why (%llu f): ggen/t/s/sb/im/push/rgen %llu/%llu/%llu/%llu/%llu/%llu/%llu | t_hi %llu | thi_why reghi/texd/texa/sampd %llu/%llu/%llu/%llu",   // Wave 13K/13L; Wave 13M: rgen cause + ab_tex_hi split of t; Wave 13N: t_hi builds by cause
               (unsigned long long)frames, (unsigned long long)g_rprof.arg_mgen_why[0], (unsigned long long)g_rprof.arg_mgen_why[1],
               (unsigned long long)g_rprof.arg_mgen_why[2], (unsigned long long)g_rprof.arg_mgen_why[3], (unsigned long long)g_rprof.arg_mgen_why[4],
-              (unsigned long long)g_rprof.arg_mgen_why[5]);
-         MLOG("replay ggen why (%llu f): regseen/drain/pass/fb/geo/poolbase/prog/other %llu/%llu/%llu/%llu/%llu/%llu/%llu/%llu",   // Wave 13L
+              (unsigned long long)g_rprof.arg_mgen_why[5], (unsigned long long)g_rprof.arg_mgen_why[6], (unsigned long long)g_rprof.arg_mgen_thi,
+               (unsigned long long)g_rprof.arg_thi_why[0], (unsigned long long)g_rprof.arg_thi_why[1], (unsigned long long)g_rprof.arg_thi_why[2], (unsigned long long)g_rprof.arg_thi_why[3]);
+         MLOG("replay ggen why (%llu f): regseen/drain/pass/fb/geo/poolbase/prog/pool/sparse/host/other %llu/%llu/%llu/%llu/%llu/%llu/%llu/%llu/%llu/%llu/%llu | rgen reg/dirty/ser %llu/%llu/%llu | patch tx/sb/ht/tu %llu/%llu/%llu/%llu | rgen_reval %llu | patch_bail scope/noncb/bord/oth/kind/thi/tx/tb/sb/sparse/sblen %llu/%llu/%llu/%llu/%llu/%llu/%llu/%llu/%llu/%llu/%llu | ggprog rst/qact/forg/rest %llu/%llu/%llu/%llu | noncb_why texu/sampu/tbufu/sbufu/imgu %llu/%llu/%llu/%llu/%llu",   // Wave 13L; Wave 13M: pool/sparse/host tags, rgen split, patch classes; Wave 13N: patch bails by gate (rgen ser = live-ser firings); Wave 13O: bail split by exact gate; Wave 13Q: patch ht + ggprog by site; Wave 13R: sblen split from bord + noncb_why; Wave 13S: patch tu + rgen_reval
               (unsigned long long)frames, (unsigned long long)g_rprof.arg_ggen_tag[GG_REGSEEN], (unsigned long long)g_rprof.arg_ggen_tag[GG_DRAIN],
               (unsigned long long)g_rprof.arg_ggen_tag[GG_PASS], (unsigned long long)g_rprof.arg_ggen_tag[GG_FB], (unsigned long long)g_rprof.arg_ggen_tag[GG_GEO],
-              (unsigned long long)g_rprof.arg_ggen_tag[GG_POOLBASE], (unsigned long long)g_rprof.arg_ggen_tag[GG_PROG], (unsigned long long)g_rprof.arg_ggen_tag[GG_OTHER]); }
+              (unsigned long long)g_rprof.arg_ggen_tag[GG_POOLBASE], (unsigned long long)g_rprof.arg_ggen_tag[GG_PROG], (unsigned long long)g_rprof.arg_ggen_tag[GG_POOL],
+              (unsigned long long)g_rprof.arg_ggen_tag[GG_SPARSE], (unsigned long long)g_rprof.arg_ggen_tag[GG_HOST], (unsigned long long)g_rprof.arg_ggen_tag[GG_OTHER],
+              (unsigned long long)g_rprof.arg_rgen_why[0], (unsigned long long)g_rprof.arg_rgen_why[1], (unsigned long long)g_rprof.arg_rgen_why[2],
+              (unsigned long long)g_rprof.arg_patch_tx, (unsigned long long)g_rprof.arg_patch_sb, (unsigned long long)g_rprof.arg_patch_ht, (unsigned long long)g_rprof.arg_patch_tu,
+              (unsigned long long)g_rprof.arg_rgen_reval,
+               (unsigned long long)g_rprof.arg_patch_bail[0], (unsigned long long)g_rprof.arg_patch_bail[1], (unsigned long long)g_rprof.arg_patch_bail[2], (unsigned long long)g_rprof.arg_patch_bail[3],
+               (unsigned long long)g_rprof.arg_patch_bail[4], (unsigned long long)g_rprof.arg_patch_bail[5], (unsigned long long)g_rprof.arg_patch_bail[6], (unsigned long long)g_rprof.arg_patch_bail[7],
+               (unsigned long long)g_rprof.arg_patch_bail[8], (unsigned long long)g_rprof.arg_patch_bail[9], (unsigned long long)g_rprof.arg_patch_bail[10],
+               (unsigned long long)g_rprof.arg_gg_prog_why[GGP_RESET], (unsigned long long)g_rprof.arg_gg_prog_why[GGP_QACT], (unsigned long long)g_rprof.arg_gg_prog_why[GGP_FORGET], (unsigned long long)g_rprof.arg_gg_prog_why[GGP_RESTORE],
+               (unsigned long long)g_rprof.arg_noncb_why[0], (unsigned long long)g_rprof.arg_noncb_why[1], (unsigned long long)g_rprof.arg_noncb_why[2], (unsigned long long)g_rprof.arg_noncb_why[3], (unsigned long long)g_rprof.arg_noncb_why[4]);
+         { static uint64_t lser_last[7]; uint64_t lv[7]; for (int i = 0; i < 7; i++) { lv[i] = atomic_load_explicit(&g_live_ser_why[i], memory_order_relaxed); }   // Wave 13O: live-ser firings by owner site this window
+           MLOG("replay lser why (%llu f): put/del/oth/tput/tk/ev/ext %llu/%llu/%llu/%llu/%llu/%llu/%llu", (unsigned long long)frames,
+                (unsigned long long)(lv[0] - lser_last[0]), (unsigned long long)(lv[1] - lser_last[1]), (unsigned long long)(lv[2] - lser_last[2]), (unsigned long long)(lv[3] - lser_last[3]),
+                (unsigned long long)(lv[4] - lser_last[4]), (unsigned long long)(lv[5] - lser_last[5]), (unsigned long long)(lv[6] - lser_last[6]));
+           for (int i = 0; i < 7; i++) lser_last[i] = lv[i]; } }
     memset(&g_rprof, 0, sizeof g_rprof);
 }
 void mtl_sub_begin(void) {
@@ -5705,6 +5730,16 @@ static MTLTextureDescriptor *tex_desc(const tex_t *t, int packaged) {
     // of it (rt_view_upgrade), packing the bits in its shader. Nintendo Switch Sports Resort's NDSR upscaler input is one, made again at each new size of its dynamic resolution: without
     // this every one of them was upgraded (copied into a new texture) at its first pass, 27 in 80 s of its menus
     if (d.pixelFormat == MTLPixelFormatRGB9E5Float && (d.usage & MTLTextureUsageRenderTarget)) d.usage |= MTLTextureUsagePixelFormatView;
+    // Wave 13M (log 4_3: 30 copy-upgrades base format 53 -> view format 53 for R32Uint image-atomic views):
+    // Hogwarts Legacy's dynamic-resolution RTs are taken as R32Uint atomics through a format view; made
+    // without the usage (~every resolution step) each was upgraded by copying into a new texture. With
+    // DM_NVN_EAGER_IMG_WRITE=1 (this title's env) an R32Float or R32Uint that is a render target or
+    // shader-writable carries PixelFormatView from creation, so the view is free. The usage costs lossless
+    // compression on that texture, which is why this stays behind the eager flag instead of unconditional.
+    // Wave 13N (log.prev: 18 upgrades remained, base format 53): Metal format 53 is R32Uint and 55 is
+    // R32Float - Hogwarts creates R32Uint textures and reads them through R32Float views, so the eager
+    // usage belongs on R32Uint too (13M put it on R32Float only, which is why 18 upgrades survived).
+    if ((d.pixelFormat == MTLPixelFormatR32Float || d.pixelFormat == MTLPixelFormatR32Uint) && eager_img_write() && (d.usage & (MTLTextureUsageRenderTarget | MTLTextureUsageShaderWrite))) d.usage |= MTLTextureUsagePixelFormatView;
     return d;
 }
 // A level's size as its Metal texture holds it (tex_desc): width, rows, and depth planes (z may be NULL). A 1D (target 0) or 1D array (3) texture is one row; a 1D array's NVN
@@ -6415,7 +6450,9 @@ static __attribute__((cold, noinline)) void mem_trim(void) {
     g_sweep_last = g_tu_now;   // pkg_sweep runs right after mem_trim; avoid a back-to-back scan on the same submission
     unsigned gn = 0; uint64_t gb = geo_big_trim(1024, &gn);   // Wave 11: blocks fenced within ~1,024 submissions (~3 s) stay for reuse instead of trim/reallocate churn; older completed blocks go
     unsigned qn = 0; uint64_t qb = ubq_trim(0, &qn); (void)qn; (void)qb;   // idle submit-time uniform snapshot slabs
-    unsigned un = 0; uint64_t ub = up_slot_trim(&un, 0, 1, 1);   // overflow + src-copy only: primary slot blocks stay for the next batch
+    sys_mem_t m = sys_mem();   // Wave 13S: read once for the guard below (the log line reuses it)
+    unsigned un = 0; uint64_t ub = 0;
+    if (lv == 1 || m.free < (128ull << 20) || eb >= (4ull << 20)) ub = up_slot_trim(&un, 0, 1, 1);   // Wave 13S: overflow + src-copy only, and only when worth it - at CRITICAL with >=128 MiB free and <4 MiB of packages reclaimed, dropping 3x4 MiB staging blocks just forces re-allocation churn next batch while freeing ~0 of what pressure asked for
     edge_heap_trim();
     unsigned long d0 = defer_count();
     defer_drain();
@@ -6423,7 +6460,6 @@ static __attribute__((cold, noinline)) void mem_trim(void) {
     unsigned long d1 = defer_count();
     res_commit();
     atomic_fetch_add(&g_mp_trims, 1); atomic_fetch_add(&g_mp_freed, rb + sb + eb + gb + ub);
-    sys_mem_t m = sys_mem();
     MLOG("[mem] memory pressure trim (%s): recycled render-target heaps %u, %llu MB; packaged textures' spares %u, %llu MB; uploaded textures idle 30 s %u, %llu MB (of %u packages: used lately %u, sparse / placed / a view %u, GPU-written %u, held %u); geometry scratch %u, %llu MB; upload staging blocks %u, %llu MB (freed when their submission completes); deferred releases drained %lu, still waiting for the GPU %lu; %.1f ms; system free %llu MB, wired %llu MB, residency set %llu MB",
          lv == 2 ? "critical" : "warn", rn, (unsigned long long)(rb >> 20), sn, (unsigned long long)(sb >> 20), en, (unsigned long long)(eb >> 20), g_evict_why[0], g_evict_why[1], g_evict_why[2], g_evict_why[3], g_evict_why[4], gn, (unsigned long long)(gb >> 20), un, (unsigned long long)(ub >> 20), d0 > d1 ? d0 - d1 : 0, d1, (clock_gettime_nsec_np(CLOCK_UPTIME_RAW) - t0) / 1e6,
          (unsigned long long)m.free, (unsigned long long)m.wired, (unsigned long long)(g_res ? g_res.allocatedSize >> 20 : 0));
@@ -8012,7 +8048,7 @@ void mtl_tex_cpu_written(const tex_t *t) {
         if (!nvn_hm_get(&cp->live, &serial) && !nvn_hm_get(&cp->retired, &serial)) {
             nvn_hm_put(live ? &cp->live : &cp->retired, &serial, t->pool ? (void *)t->pool : (void *)1);
             if (live) g_cpu_tex_n++;
-            own_note(serial);   // its texture IDs resolve again through the packaged path (tex_by_id view_pkg)
+            own_note_live(serial);   // its texture IDs resolve again through the packaged path (tex_by_id view_pkg) (Wave 13N: live resolution changed)
             static int n; if (n++ < 16) MLOG("CPU-written texture ser=%llu %ux%ux%u format %#x target %d levels %u: uploaded / re-uploaded like a swizzled texture", (unsigned long long)serial, t->d.width, t->d.height, t->d.depth, t->d.format, t->d.target, t->d.levels);
         }
     }
@@ -8162,7 +8198,7 @@ static void cpu_unc_drop(void) {
     for (uint32_t i = 0; i < n; i++) {
         __unsafe_unretained id o = tex_get(ser[i]);
         if ([o isKindOfClass:[NvPkg class]]) { NvPkg *pk = o; id<MTLTexture> mt = pk->view ? pk->view : pk->tex; if (mt) tex_put(ser[i], mt); }
-        own_note(ser[i]);
+        own_note_live(ser[i]);   // Wave 13N: the serials resolve to GPU textures from now on
     }
     if (n) { static int nl; if (nl++ < 8) MLOG("storage the GPU writes: %u uncompressed textures taken from it are GPU textures from now on", n); }
     free(ser);
@@ -8275,7 +8311,7 @@ static void movie_kept_add(uint64_t serial) {
 static void movie_kept_flush(void) {
     if (!g_nmovie_kept) return;
     if (g_nmovie_kept < 0) own_epoch();
-    else for (int i = 0; i < g_nmovie_kept; i++) own_note(g_movie_kept[i]);
+    else for (int i = 0; i < g_nmovie_kept; i++) own_note_live(g_movie_kept[i]);   // Wave 13N
     g_nmovie_kept = 0;
 }
 static int movie_fmt_compat(uint32_t a, uint32_t b) {
@@ -8317,7 +8353,7 @@ static movie_notes_t movie_notes_take_locked(const movie_tex_t *mv) {   // g_mov
 }
 static void movie_notes_emit(const movie_notes_t *notes) {
     if (notes->epoch) { own_epoch(); return; }
-    for (int i = 0; i < notes->n; i++) own_note(notes->s[i]);
+    for (int i = 0; i < notes->n; i++) own_note_live(notes->s[i]);   // Wave 13N
 }
 static void movie_free_detached(movie_tex_t *mv) {   // outside g_movie_mu: releases retained slots (res_remove) and frees mv
     if (!mv) return;
@@ -8609,7 +8645,7 @@ static int movie_tex_resolve(const tex_t *t, int off, id<MTLTexture> __strong *o
                         pk->spare = old; pk->spare_fence = g_fence + 1; spare_note(pk);
                     }
                 }
-                own_note(t->serial);
+                own_note_live(t->serial);   // Wave 13N: the packaged view was replaced
             } else {
                 pk = [NvPkg new]; pk->mem = (uintptr_t)t->mem; pk->pool = t->pool; pk->size = t->L.size; pk->used_tu = g_tu_now;
                 pk->lost_gen = atomic_load(&g_up_lost_gen); pk->sub = g_sub_serial; pk->tex = v; pk->movie_gen = cur_gen;
@@ -9273,7 +9309,7 @@ static void *tex_mtl_resolve(const tex_t *ct, int *in_storage, int retired, id<M
                 }
                 if (pk->sparse) sparse_view(pk, t);
                 zb_report(t, pk->sparse ? (unsigned)pk->vbase : 0, "re-upload");
-                own_note(t->serial); pk->stamp = st; pk->vgen = pk->vseen = vg; pk->span = nvn_dirty_span(t->mem, t->L.size); pk->seen = st; g_pkg_reuploads++; pkg_hash_take(pk, t); pkg_edges_take(pk, t); }
+                own_note_live(t->serial); pk->stamp = st; pk->vgen = pk->vseen = vg; pk->span = nvn_dirty_span(t->mem, t->L.size); pk->seen = st; g_pkg_reuploads++; pkg_hash_take(pk, t); pkg_edges_take(pk, t); }   // Wave 13N: the re-upload replaced the texture
             if (nt && !pk->sparse) { bcp_up_follow(t, nt); ua_note_cpu_write(t, nt); }   // the CPU's bytes reach the other side of a compressed-alias pair too
             return tex_mtl_result(pk->view ? pk->view : pk->tex, owned);
         }
@@ -10510,7 +10546,8 @@ static void *rp_begin_ex_(int clear_only) {
     g_stat_pass++;   // gp_begin records this pass; match the attachment and draw dump labels
     g_enc = enc_r_begin_pass(pd);
     if (g_enc && ds_clear) fb_ds_note_write(ds_clear);
-    args_dirty_all_tag(GG_PASS);   // Wave 13L tag
+    // Wave 13N: no GG_PASS dirty here - opening a pass changes no binding any block was encoded from (args_scope_ok
+    // is submission-scoped now; fb_prepare still dirties GG_FB when feedback substitution activates/deactivates).
     if (enc_label_on()) { id<MTLTexture> lt = pd.colorAttachments[0].texture ?: pd.depthAttachment.texture ?: pd.stencilAttachment.texture; g_el_w = (int)lt.width; g_el_h = (int)lt.height; g_el_draws = 0; g_el_key[0] = 0; }
     return (__bridge void *)g_enc;
 }
@@ -10780,10 +10817,13 @@ static void shmap_read(void) {
     uint8_t ab_cbuf_only;   // 0 not decided, 1: its only bindings read through a uniform buffer are plain CBUF slots (args_cbuf_only), so a block can be patched when only those changed; 2 not
     uint8_t ab_np, ab_ix[23]; uint16_t ab_cb_mask; uint8_t ab_has_cbsize, ab_cb_other, ab_cb_direct, ab_cbs_aid; uint8_t ab_cb_bix[16];   // rf.b indices of CBUF/CBSIZE bindings for encode_args_patch_cb (0 unbuilt, 1..24 = n+1, 0xff overflow)
     uint16_t ab_noncb_mask; uint8_t ab_noncb_built, ab_noncb_ok;   // Wave 13I: UBO regs read via TEXH/SAMPH/TBUFU/SBUFU/TEXU/SAMPU/IMGU/UBOP bindings (patch_cb widening)
+    uint16_t ab_noncb_hard_mask, ab_noncb_patch_mask; uint8_t ab_noncb_hard_ok;   // Wave 13Q: hard = unpacked-array kinds whose slots encode_args_patch cannot re-resolve (TEXU/SAMPU/TBUFU/SBUFU/IMGU); patch = TEXH/SAMPH/UBOP, re-resolved by encode_args_patch itself (the full mask above still gates encode_args_patch_cb)
     uint64_t ab_kgen[4], ab_ggen; uint8_t ab_kind_mask, ab_kind_built;   // Wave 13J: per-kind binding generations at encode (g_args_kgen / g_args_ggen); ab_kind_mask bits: 0 direct TEX/TBUF, 1 direct SAMP, 2 SSBO (SBUFP), 3 IMG
-    uint64_t ab_tex_mask; uint8_t ab_tex_hi, ab_ssbo_hi, ab_push; uint16_t ab_ssbo_mask; uint64_t ab_pushgen;   // Wave 13L: slots/regs actually read (reformats: tex reg<64 mask, ssbo reg<16 mask; hi = a dynamic/out-of-mask read falls back to the stage-wide kind gen), push readers + push generation at encode
+    uint64_t ab_tex_mask[4]; uint8_t ab_tex_hi, ab_tex_hi_why, ab_ssbo_hi, ab_push, ab_has_rid, ab_fb_used, ab_has_rw; uint16_t ab_ssbo_mask; uint64_t ab_pushgen, ab_rgen, ab_rgen_reg, ab_rgen_ser;   // Wave 13S: ab_rgen_reg/ab_rgen_ser = the split arms at encode (g_args_rgen_reg_gen/_ser_gen)   // Wave 13L: slots/regs actually read (reformats: tex reg<64 mask, ssbo reg<16 mask; hi = a dynamic/out-of-mask read falls back to the stage-wide kind gen), push readers + push generation at encode; Wave 13M: ab_has_rid (a binding encodes a texture/sampler/image RID directly) + ab_rgen (g_args_rgen_gen at encode; RID shaders skip the block on a reg/dirty/ser change, others reuse); Wave 13N: tex mask widened to slots 0..255 (NTEX/64 words - UE separate binds live at 128+, which is why t_hi was 100%), ab_tex_hi_why (0 reg>=NTEX, 1 TEXD, 2 TEXA, 3 SAMPD), ab_fb_used (block encoded under active feedback substitution), ab_has_rw (writable SSBO/IMG binding: no cross-pass reuse)
     uint64_t ab_cbs_gen, ab_cbs_epoch;   // g_cbsize_gen and g_arena_epoch when the shader's last CBSIZE slot was written
     uint8_t ab_gnp, ab_gix[23], ab_sblen_aid, ab_sblen_ok; uint32_t *ab_sblen_cpu; uint64_t ab_sblen_epoch;   // rf.b indices of CBUF/CBSIZE/GEOMETRY/SBUFP/UBOP for g_args_geo_only patching, plus sblen snapshot
+    uint8_t ab_tbias_aid, ab_tbias_ok; uint32_t *ab_tbias_cpu; uint64_t ab_tbias_epoch;   // Wave 13O: TBIAS binding's arg slot + the tbias table snapshot encode_args_patch rewrites (slow stamps both, like sblen)
+    uint32_t ab_bmask;   // Wave 13R: border-twin mask slow stamped (telemetry for the border block; patch_cb/patch copies preserve it - the border block's contents depend only on sampler bindings, see encode_args_patch)
     uint64_t ab_sbuf_epoch, ab_sbuf_gen;   // epoch nonzero when this block names a sparse storage page table
     uint8_t bd_sampu, vc_tf, vc_any; uint64_t vc_vgen;   // border_need SAMPU classification (0 unbuilt, 1 no SAMPU, 2 has SAMPU); vconv_bind negative memo
     __unsafe_unretained id<MTLBuffer> ab_buf; uint8_t *ab_cpu; uint64_t ab_gpu; size_t ab_off; uint64_t ab_pass, ab_sub, ab_epoch; uint32_t ab_binst; uint64_t ab_pgen, ab_hgen, ab_gen, ab_ugen, ab_ubd_ver; int ab_npend;   // ab_gen / ab_ugen: the stage's binding generations it was written at (g_args_gen); ab_pass: serial of the render pass that encoded this argument block - reused only within the same pass; ab_sub / ab_epoch / ab_npend / ab_ubd_ver: compute submission/arena/pending-write guard; ab_pgen/ab_hgen: g_pool_snap_gen/g_htab_snap_gen when it was encoded (Wave 13I split)
@@ -11784,7 +11824,7 @@ static void treg_sparse_notes(void) {
     g_ntreg_sp = w;
     os_unfair_lock_unlock(&g_rmu);
     if (ns > 1) qsort(ser, ns, sizeof *ser, sp_cmp);
-    for (size_t i = 0; i < ns; i++) if (!i || ser[i] != ser[i - 1]) own_note(ser[i]);
+    for (size_t i = 0; i < ns; i++) if (!i || ser[i] != ser[i - 1]) own_note_live(ser[i]);   // Wave 13N: the serials left the texture registrations
 }
 static int *g_treg_transient; static size_t g_ntreg_transient, g_treg_transient_cap;
 static uint64_t g_treg_trans_gen = 1, g_treg_takeover_gen;
@@ -11852,7 +11892,7 @@ static void treg_retire_serial(uint64_t ser) {
     }
     // Replay can consume serial_del's note before the descriptors retire. Notify it again
     // while holding the descriptor lock so tables pick up the change to view lifetime.
-    if (head) own_note(ser);
+    if (head) own_note_live(ser);   // Wave 13N: view lifetime changed under the descriptor lock
     os_unfair_lock_unlock(&g_rmu);
 }
 static void pool_snap_res_check(void);
@@ -12493,11 +12533,10 @@ static void tb2_gone_clear(void) {
 static void tb2_gone_drop_bufs(const void *const *bufs, int nb) {   // caller holds g_rmu
     if (!g_tb2_gone_n && !g_tvp_rows_n) return;
     if (nb < 0) { tb2_gone_clear(); return; }
-    int retired = 0;
     for (int i = 0; i < TB2_WAYS && nb > 0; i++) {
         if (g_tb2_gone[i].v) {
             for (int j = 0; j < nb; j++) if (g_tb2_gone[i].buf == bufs[j]) {
-                defer_obj_release((__bridge id)g_tb2_gone[i].v); CFRelease(g_tb2_gone[i].v); memset(&g_tb2_gone[i], 0, sizeof g_tb2_gone[i]); g_tb2_gone_n--; tb2_gone_bump_slot((uint32_t)i); retired = 1;
+                defer_obj_release((__bridge id)g_tb2_gone[i].v); CFRelease(g_tb2_gone[i].v); memset(&g_tb2_gone[i], 0, sizeof g_tb2_gone[i]); g_tb2_gone_n--; tb2_gone_bump_slot((uint32_t)i);   // per-slot bump unproves exactly the memo entries naming this slot
                 break;
             }
         }
@@ -12508,7 +12547,7 @@ static void tb2_gone_drop_bufs(const void *const *bufs, int nb) {   // caller ho
             }
         }
     }
-    if (retired) tb2_memo_invalidate_all();
+    // Wave 13S: no tb2_memo_invalidate_all() here (was wiping all 4,096 memo entries per retired chunk - the 47% memo miss rate): each dropped slot bumped its own generation above, and the sole caller's paired vc_drop_bufs drops every VC_SLOT view on these buffers via tb2_gone_drop_view. The nb<0 clear path still invalidates whole (tb2_gone_clear).
 }
 // Wave 13A: lead is passed in (computed once by the caller on a memo miss) instead of recomputed
 // here; *out_gi is the g_tb2_gone slot the returned view is stored in (UINT32_MAX when it is not:
@@ -12555,7 +12594,9 @@ static id<MTLTexture> tbuf_as_2d_core(int tid, id<MTLTexture> t, int dpf, uint64
     if (!g_tb2_made++) MLOG("texture buffer read by wrapped 1D fetches: bound as %ux%u rows of %u bytes (texture ID %d, %llu elements; first case)", w, h, row, tid, (unsigned long long)gn);
     tex_meta_set(v, tt, TEX_META_BUFFER, 0);
     *rid = v.gpuResourceID._impl; g_tb2_binds++;
-    if ((s = vc_set_for(root, tt->pool)) && !s->rows) { s->rows = (void *)CFBridgingRetain(v); s->rows_rid = *rid; s->rows_n = gn; }
+    if ((s = vc_set_for(root, tt->pool)) && !s->rows) { s->rows = (void *)CFBridgingRetain(v); s->rows_rid = *rid; s->rows_n = gn;
+        if (out_gi) *out_gi = TB2_MEMO_VC_SLOT;   // Wave 13S: the vc set retains it and vc_rows_drop invalidates VC_SLOT memo entries - no duplicate g_tb2_gone entry (which round-robin evicted live views and bumped their slots, tanking the memo hit rate); a pre-existing different-mode s->rows still goes through the gone cache below
+        return v; }
     {   // 4-way cache by viewed buffer/range/format (a texture the owner no longer holds, a second
         // format/range view on an already-cached root buffer, and -- Wave 13A -- also a vc-stored
         // view, so the memo has a retaining g_tb2_gone slot to prove lifetime against; the vc set
@@ -13805,6 +13846,7 @@ static inline void args_dirty_ubo_reg(int st, int reg) { uint64_t seq = ++g_args
 static inline void args_dirty_ssbo_reg(int st, int reg) { uint64_t seq = ++g_args_seq; g_args_gen[st] = seq; g_ssbo_sgen[st][reg] = seq; g_args_kgen[st][2] = seq; }   // Wave 13J: SSBO binds are kind 2
 static inline void args_dirty_all(void) { for (int st = 0; st < NVN_RESOURCE_STAGES; st++) { args_dirty(st); g_args_ubd_ugen[st] = g_args_seq; } }
 static inline void args_dirty_all_tag(uint8_t tag) { g_ggen_tag_next = tag; args_dirty_all(); g_ggen_tag_next = GG_OTHER; }   // Wave 13L
+static inline void args_dirty_tag(int st, uint8_t tag) { g_ggen_tag_next = tag; args_dirty(st); g_ggen_tag_next = GG_OTHER; }   // Wave 13M: single-stage tagged dirty (fb paths)
 static inline void cbsize_dirty_all(void) { for (int st = 0; st < NVN_RESOURCE_STAGES; st++) g_cbsize_gen[st]++; }
 static inline int args_changed(int st) { return g_args_gen[st] > g_args_wrote[st] || g_args_ugen[st] > g_args_wrote[st]; }   // a binding of the stage changed since it last wrote a block
 // A deferred inline update changes what the draws after it read through the uniform bindings it overlaps (they get a shadow): the argument blocks of those stages are written again.
@@ -14323,7 +14365,7 @@ static const prog_t *bind_stages(const prog_t *p, int stages) {
     if (!v) return NULL;
     int same = 1; for (int st = 1; st < 5; st++) if (S.bst[st] && S.bst[st] != v) same = 0;
     if (same && S.bst[1] == v) return v;
-    enum { NCMP = 64 };
+    enum { NCMP = 256 };   // Wave 13S: was 64 - UE4's active VS+FS pairs thrashed the ring (each eviction serial_del'd a combined prog, storming rgen; now serial_del_prog + a deeper ring)
     static prog_t cp[NCMP]; static const prog_t *ck[NCMP][5]; static uint64_t cs[NCMP][5]; static int ncp, next;
     for (int i = 0; i < ncp; i++) {
         int hit = 1; for (int st = 0; st < 5 && hit; st++) hit = ck[i][st] == S.bst[st] && (!S.bst[st] || cs[i][st] == S.bst[st]->serial);
@@ -14333,7 +14375,7 @@ static const prog_t *bind_stages(const prog_t *p, int stages) {
     // Never the slot S.prog names: OP_BIND_PROGRAM tells a change by the pointer (np != S.prog), so a new combination returned in the bound slot would keep the last draw's state as
     // if nothing changed (stale argument blocks, PR #2249). It can when the bound combination is the next to be replaced: more than NCMP combinations, a hit on the oldest, then a miss
     if (&cp[i] == S.prog) i = next++ % NCMP;
-    if (cp[i].serial) serial_del(cp[i].serial);
+    if (cp[i].serial) serial_del_prog(cp[i].serial);   // Wave 13S: combined-prog serial - no ser notes (was serial_del: every ring eviction bumped g_ser_live_gen)
     NvProg *o = [NvProg new];
     for (int st = 0; st < 5; st++) { ck[i][st] = S.bst[st]; cs[i][st] = S.bst[st] ? S.bst[st]->serial : 0; if (S.bst[st]) { __unsafe_unretained NvProg *src = prog_get(S.bst[st]); o->sh[st] = src ? src->sh[st] : nil; } }
     prog_fold_gs(o);   // the geometry stage came from another program (see prog_fold_gs)
@@ -14350,19 +14392,39 @@ static void prog_resolve(void) {
     S.prog = np; PSO_DIRTY_PROG();
     static unsigned n; if (!n++ || !(n & (n - 1))) MLOG("combined program taken again after a state restore: its ring slot had been reused (%u times so far)", n);
 }
-static inline void state_restore_caches(void) {
-    args_dirty_all(); cbsize_dirty_all(); fbc_gen_bump();
+static inline void state_restore_caches_nodirty(void) {   // Wave 13O: state_restore_caches minus the args dirty (probe restores restore generations instead, below)
+    cbsize_dirty_all(); fbc_gen_bump();   // Wave 13M tag
     g_ed_dirty = ED_ALL_DYN;
     g_vattr_gen++; g_vstream_gen++;
     g_vbuf_unaligned_mask = 0x10000u; g_vbuf_dirty = 0xffffu; g_vbuf_ubd_clean = 0;
     g_pso_st_sgen++; g_mpso_sgen++;
+}
+static inline void state_restore_caches_why(int why) {   // Wave 13Q: GG_PROG dirty counted by site (reset/qact/forget/restore) on the ggen-why line
+    if (rprof_enabled()) g_rprof.arg_gg_prog_why[why]++;
+    args_dirty_all_tag(GG_PROG);   // full restores (state_reset, queue activation): bindings genuinely replaced, every block re-encodes
+    state_restore_caches_nodirty();
+}
+static inline void state_restore_caches(void) { state_restore_caches_why(GGP_RESTORE); }   // geometry walks and other restores
+// Wave 13O: the probe save/restores (pso_predict_rest, fsm_plan/run, csh hoist) memcpy S back after walking ahead
+// with state_op/draw. Dirtying every stage there (GG_PROG, ~60k misses/300f in log 5_3) forced a full slow
+// re-encode of every shader after each probe. Instead the probe sites snapshot the scalar generations with S
+// (args_snap_save) and restore them with S (args_snap_restore): pre-probe blocks fast/patch-hit against the
+// restored bindings (per-slot seqs the probe bumped still compare greater, so patch routes resolve the restored
+// S values), and probe-encoded blocks mismatch the restored ggen and re-encode slow. Same pattern as
+// geo_mesh_draw's stage-1 restore (nvn_geometry.inc).
+typedef struct { uint64_t gen[NVN_RESOURCE_STAGES], ngen[NVN_RESOURCE_STAGES], ggen[NVN_RESOURCE_STAGES], ugen[NVN_RESOURCE_STAGES], ubd_ugen[NVN_RESOURCE_STAGES], pgen[NVN_RESOURCE_STAGES], tag[NVN_RESOURCE_STAGES], kgen[NVN_RESOURCE_STAGES][4]; } args_snap_t;
+static inline void args_snap_save(args_snap_t *s) {
+    for (int st = 0; st < NVN_RESOURCE_STAGES; st++) { s->gen[st] = g_args_gen[st]; s->ngen[st] = g_args_ngen[st]; s->ggen[st] = g_args_ggen[st]; s->ugen[st] = g_args_ugen[st]; s->ubd_ugen[st] = g_args_ubd_ugen[st]; s->pgen[st] = g_args_pgen[st]; s->tag[st] = g_ggen_tag[st]; for (int k = 0; k < 4; k++) s->kgen[st][k] = g_args_kgen[st][k]; }
+}
+static inline void args_snap_restore(const args_snap_t *s) {
+    for (int st = 0; st < NVN_RESOURCE_STAGES; st++) { g_args_gen[st] = s->gen[st]; g_args_ngen[st] = s->ngen[st]; g_args_ggen[st] = s->ggen[st]; g_args_ugen[st] = s->ugen[st]; g_args_ubd_ugen[st] = s->ubd_ugen[st]; g_args_pgen[st] = s->pgen[st]; g_ggen_tag[st] = (uint8_t)s->tag[st]; for (int k = 0; k < 4; k++) g_args_kgen[st][k] = s->kgen[st][k]; }
 }
 static int g_state_inited;
 static void state_reset(void) {
     g_rc_skip=0; g_fb_tiled_bar = 0;
     g_state_inited = 1;
     memset(&S, 0, sizeof S);
-    g_pso_dirty = g_dss_dirty = 1; state_restore_caches();
+    g_pso_dirty = g_dss_dirty = 1; state_restore_caches_why(GGP_RESET);   // Wave 13Q: counted by site
     for (int i = 0; i < 8; i++) S.blend[i] = (blend_st){i, NVN_BLEND_FUNC_ONE, NVN_BLEND_FUNC_ZERO, NVN_BLEND_FUNC_ONE, NVN_BLEND_FUNC_ZERO, NVN_BLEND_EQUATION_ADD, NVN_BLEND_EQUATION_ADD};
     S.color = (color_st){0, NVN_LOGIC_OP_COPY, NVN_ALPHA_FUNC_ALWAYS}; S.chmask.mask = 0xffffffffu;
     S.poly = (poly_st){NVN_FACE_NONE, NVN_FRONT_FACE_CCW, NVN_POLYGON_MODE_FILL, 0};
@@ -14420,7 +14482,7 @@ static void queue_program_preserve(void) {
     for(int i=0;i<count;i++) q->programs[i]=next[i];
     for(int i=0;i<5;i++) S.bst[i]=index[i]<0?NULL:&q->programs[index[i]];
     S.cprog=index[5]<0?NULL:&q->programs[index[5]];
-    S.rprog=index[6]<0?NULL:&q->programs[index[6]]; S.prog=bind_stages(NULL,0); args_dirty_all();
+    S.rprog=index[6]<0?NULL:&q->programs[index[6]]; S.prog=bind_stages(NULL,0);   // Wave 13Q: NO GG_PROG dirty - this only snapshots the bound prog_t structs into q->programs[] and repoints S.bst/cprog/rprog/prog at the identical shaders (same serials/sh[]); no resource binding (ubo/tex/samp/ssbo/img/push) changes, so every ab_buf stays valid. Was 110-128k of the 300f ggen misses (log 6_2)
 }
 void mtl_queue_activate(uint64_t serial) {   // caller holds the submission lock
     if (g_active_queue && g_active_queue->serial == serial) return;
@@ -14435,7 +14497,7 @@ void mtl_queue_activate(uint64_t serial) {   // caller holds the submission lock
         q->serial = serial; q->next = g_queue_states; g_queue_states = q;
         state_reset(); memset(&R, 0, sizeof R);
     }
-    g_active_queue = q; g_pso_dirty = g_dss_dirty = 1; state_restore_caches();
+    g_active_queue = q; g_pso_dirty = g_dss_dirty = 1; state_restore_caches_why(GGP_QACT);   // Wave 13Q: counted by site
 }
 void mtl_queue_forget(uint64_t serial) {   // caller holds the submission lock
     queue_state **p = &g_queue_states;
@@ -14464,7 +14526,7 @@ void mtl_prog_forget(const prog_t *p) {   // caller holds the submission lock
     int active = prog_unbind(&S, p) > 0, inactive = 0;
     if (host && host != p && prog_unbind(&S, host) > 0) active = 1;
     if (active) S.prog = bind_stages(NULL, 0);   // a composite of p's stage and another program's: taken again from the stages left (a saved queue's is at its activation, prog_resolve)
-    if (S.prog != prog || S.cprog != cprog || S.rprog != rprog) { PSO_DIRTY(); args_dirty_all_tag(GG_PROG); }   // Wave 13L tag
+    if (S.prog != prog || S.cprog != cprog || S.rprog != rprog) { PSO_DIRTY(); if (rprof_enabled()) g_rprof.arg_gg_prog_why[GGP_FORGET]++; args_dirty_all_tag(GG_PROG); }   // Wave 13L tag; Wave 13Q: counted by site
     for (queue_state *q = g_queue_states; q; q = q->next) if (q != g_active_queue) {
         int hit = prog_unbind(&q->s, p);
         if (host && host != p) hit += prog_unbind(&q->s, host);
@@ -19824,18 +19886,23 @@ static void pkg_sweep(void) {
     static int nl; if (nl++ < 8) MLOG("[mem] idle uploaded textures freed: %u, %llu MB, %.1f ms (in all %llu, %llu MB)", n, (unsigned long long)(b >> 20), (clock_gettime_nsec_np(CLOCK_UPTIME_RAW) - t0) / 1e6,
                                      (unsigned long long)atomic_load(&g_sweep_n), (unsigned long long)(atomic_load(&g_sweep_bytes) >> 20));
 }
-static int g_wsg_mb = -1;
+static int g_wsg_mb = -1, g_mem_uncapped; static int64_t g_mem_delta;   // Wave 13M+: DM_NVN_MEM_MODE scaling (12: bands +1200 MB, target 5600; 16: uncapped unless DM_MTL_EVICT_MB is set)
 static void mtl_ws_guard(void) {
     if (g_wsg_mb < 0) {
         const char *e = getenv("DM_MTL_EVICT_MB");
-        int dflt = TARGET_OS_IPHONE ? 4200 : 0;
+        int mem_mode = dm_mem_mode();
+        g_mem_delta = mem_mode == 12 ? 1200 : 0;
+        g_mem_uncapped = mem_mode == 16 && !(e && *e);
+        int dflt = TARGET_OS_IPHONE ? (mem_mode == 12 ? 5600 : 4200) : 0;
         g_wsg_mb = e && *e ? atoi(e) : dflt;
         uint64_t ws_mb = g_dev ? (g_dev.recommendedMaxWorkingSetSize >> 20) : 0;
         uint64_t cap_mb = ws_mb ? (ws_mb * 4) / 5 : 0;
         if (g_wsg_mb > 0 && cap_mb && (uint64_t)g_wsg_mb > cap_mb) g_wsg_mb = (int)cap_mb;
-        if (g_wsg_mb > 0) MLOG("[mem] working-set guardrail: target %d MB (working set %llu MB; DM_MTL_EVICT_MB)", g_wsg_mb, (unsigned long long)ws_mb);
+        if (g_wsg_mb > 0) MLOG("[mem] working-set guardrail: target %d MB (working set %llu MB; DM_MTL_EVICT_MB, DM_NVN_MEM_MODE=%d)", g_wsg_mb, (unsigned long long)ws_mb, mem_mode);
+        if (g_mem_uncapped) MLOG("[mem] working-set guardrail uncapped (DM_NVN_MEM_MODE=16: no proactive eviction; system memory-pressure trims still react)");
     }
     if (g_wsg_mb <= 0 || !g_dev) return;
+    if (g_mem_uncapped) { pkg_vol_promote_ready(); return; }   // mode 16: the console's whole 9 GiB pool fits the device; only reactive pressure trims (mem_pressure_event) still fire
     pkg_vol_promote_ready();
     uint64_t gpu_alloc = g_dev.currentAllocatedSize;
     uint64_t avail = UINT64_MAX;
@@ -19843,18 +19910,18 @@ static void mtl_ws_guard(void) {
     avail = os_proc_available_memory();
     { task_vm_info_data_t vi; mach_msg_type_number_t vn = TASK_VM_INFO_COUNT;
       uint64_t fp_mb = (task_info(mach_task_self(), TASK_VM_INFO, (task_info_t)&vi, &vn) == KERN_SUCCESS) ? (uint64_t)(vi.phys_footprint >> 20) : 0;
-      if (fp_mb >= 4450 && fp_mb < 4840 && tex_volatile_on()) {   // pre-CRITICAL volatile band (Wave 11/11.1): purgeable pages ready before iOS trips CRITICAL (~4,915), throttled 4 s; disjoint from the hard-evict band below (no demote-then-evict same pass)
+      if (fp_mb >= 4450 + g_mem_delta && fp_mb < 4840 + g_mem_delta && tex_volatile_on()) {   // pre-CRITICAL volatile band (Wave 11/11.1): purgeable pages ready before iOS trips CRITICAL (~4,915 at mode 8), throttled 4 s; disjoint from the hard-evict band below (no demote-then-evict same pass). Wave 13M+: bands shift by g_mem_delta (DM_NVN_MEM_MODE=12)
           static _Atomic uint64_t fp_vol_last;
           uint64_t now = clock_gettime_nsec_np(CLOCK_MONOTONIC), prev = atomic_load_explicit(&fp_vol_last, memory_order_relaxed);
           if (now - prev > 4000000000ull && atomic_compare_exchange_weak_explicit(&fp_vol_last, &prev, now, memory_order_relaxed, memory_order_relaxed)) {
               unsigned vn_ = 0; (void)pkg_mark_volatile_budget(&vn_, 150u, 32ull << 20);   // >=15 s idle, 32 MiB/pass
           }
       }
-      if (fp_mb >= 4840) {   // footprint guardrail (Wave 11/11.1): phys_footprint crossed even when GPU allocated (3.1 GB outdoors) never reaches DM_MTL_EVICT_MB - the GPU guardrail slept through 23 CRITICALs and an IOGPU unwire. Raised 4750 -> 4840 + 20 s idle floor (Wave 11.1): at 4750/10 s it evicted textures the camera panned back to 6-9 frames later (27-43 MB re-upload bursts + the f1124-1138 slot-wait storm)
+      if (fp_mb >= 4840 + g_mem_delta) {   // footprint guardrail (Wave 11/11.1): phys_footprint crossed even when GPU allocated (3.1 GB outdoors) never reaches DM_MTL_EVICT_MB - the GPU guardrail slept through 23 CRITICALs and an IOGPU unwire. Raised 4750 -> 4840 + 20 s idle floor (Wave 11.1): at 4750/10 s it evicted textures the camera panned back to 6-9 frames later (27-43 MB re-upload bursts + the f1124-1138 slot-wait storm)
           static _Atomic uint64_t fp_guard_last;
           uint64_t now = clock_gettime_nsec_np(CLOCK_MONOTONIC), prev = atomic_load_explicit(&fp_guard_last, memory_order_relaxed);
           if (now - prev > 4000000000ull && atomic_compare_exchange_weak_explicit(&fp_guard_last, &prev, now, memory_order_relaxed, memory_order_relaxed)) {
-              uint64_t need = MIN((fp_mb - 4700) << 20, 64ull << 20), need0 = need;
+              uint64_t need = MIN((fp_mb - (uint64_t)(4700 + g_mem_delta)) << 20, 64ull << 20), need0 = need;
               uint64_t ab_ = 0; uint32_t an_ = 0;
               // Wave 13F: skip the whole-table walk when the sharing table provably holds < 8 MiB
               // private (log 2_2 walked 8,642 entries for 1 MB, 12 passes running): package
@@ -19864,15 +19931,22 @@ static void mtl_ws_guard(void) {
               // Wave 13G: the estimate sums held RTs too (~500 MB outdoors), so it never gates when
               // nothing is idle-unheld: after a sweep frees < 4 MiB, cool down 12 s (the Wave 7
               // growth signal - 512+ new entries since the last sweep - overrides the cooldown).
-              static uint64_t alias_zero_until_ns; static uint32_t alias_sweep_n;
-              if (own_alias_private_est_bytes() >= (8ull << 20)
-                  && (now >= alias_zero_until_ns || own_alias_count() >= alias_sweep_n + 512)) {
-                  an_ = alias_evict_idle_bytes(120, 0, &ab_);
+              // Wave 13M (log 4_3 f2030: 62 CRITICALs + a 3,648 ms unwire): a dynamic-resolution step
+              // strands 100-238 MB across only ~20-80 RTs - far under the 512-entry override - while the
+              // 12 s cooldown from a <4 MiB sweep holds. Byte-delta override: sweep again at once when
+              // the estimate grew >= 32 MiB past the value saved when the cooldown armed; and at
+              // fp >= 4840 with >= 64 MiB estimated, evict at 30-submission idle instead of 120 so the
+              // previous resolution's RTs reclaim within ~1 s, before fp crosses ~4,915 MiB.
+              static uint64_t alias_zero_until_ns, alias_cool_est; static uint32_t alias_sweep_n;
+              uint64_t alias_est = own_alias_private_est_bytes();
+              if (alias_est >= (8ull << 20)
+                  && (now >= alias_zero_until_ns || own_alias_count() >= alias_sweep_n + 512 || alias_est >= alias_cool_est + (32ull << 20))) {
+                  an_ = alias_evict_idle_bytes(alias_est >= (64ull << 20) ? 30 : 120, 0, &ab_);
                   alias_sweep_n = own_alias_count();
-                  if (ab_ < (4ull << 20)) alias_zero_until_ns = now + 12000000000ull;
+                  if (ab_ < (4ull << 20)) { alias_zero_until_ns = now + 12000000000ull; alias_cool_est = own_alias_private_est_bytes(); }
               }
               if (ab_ >= need) need = 0; else need -= ab_;
-              unsigned en_ = 0; uint64_t eb_ = need ? pkg_evict_idle_budget(&en_, fp_mb >= 4900 ? 100u : 200u, need) : 0;   // >=20 s idle (10 s only at fp >= 4900), capped per pass
+              unsigned en_ = 0; uint64_t eb_ = need ? pkg_evict_idle_budget(&en_, fp_mb >= 4900 + g_mem_delta ? 100u : 200u, need) : 0;   // >=20 s idle (10 s only at fp >= 4900+delta), capped per pass
               if (ab_ || eb_) {
                   res_commit();
                   atomic_fetch_add(&g_wsg_trims, 1); atomic_fetch_add(&g_wsg_pkgs, en_); atomic_fetch_add(&g_wsg_bytes, ab_ + eb_);
@@ -19887,10 +19961,10 @@ static void mtl_ws_guard(void) {
     // crit on at 3,808 MB GPU (1.6 GB below the working set), clamped the target to 3,800 MB and
     // made one pass demote Volatile and hard-evict the same textures (8 trims/3,440 pkgs/8.6 s stall
     // at f2009, Hogwarts Legacy log 4). Emergency keeps the avail-only trip at a lower floor.
-    int crit = gpu_alloc > (4600ull << 20) || (gpu_alloc > (4200ull << 20) && avail < (850ull << 20));
-    int emerg = gpu_alloc > (5000ull << 20) || avail < (650ull << 20);
+    int crit = gpu_alloc > ((uint64_t)(4600 + g_mem_delta) << 20) || (gpu_alloc > ((uint64_t)(4200 + g_mem_delta) << 20) && avail < (850ull << 20));   // Wave 13M+: GPU bands shift with g_mem_delta; the avail floors are the system's, unchanged
+    int emerg = gpu_alloc > ((uint64_t)(5000 + g_mem_delta) << 20) || avail < (650ull << 20);
     uint64_t target = (uint64_t)g_wsg_mb << 20;
-    if (crit && target > (4100ull << 20)) target = 4100ull << 20;
+    if (crit && target > ((uint64_t)(4100 + g_mem_delta) << 20)) target = (uint64_t)(4100 + g_mem_delta) << 20;
     uint32_t step = emerg ? 10u : (crit ? 20u : 50u);
     if (g_wsg_last && g_tu_now >= g_wsg_last && g_tu_now - g_wsg_last < step) return;
     uint64_t vol_b = tex_volatile_on() ? atomic_load_explicit(&g_vol_pkg_bytes, memory_order_relaxed) : 0;
@@ -20802,7 +20876,7 @@ static void image_prepare_one(int tid, const nvn_rbind *b, int bindless_pool) {
             MTLTextureUsage want = MTLTextureUsageShaderWrite | (pf_atomic(base.pixelFormat) ? MTLTextureUsageShaderAtomic : 0);
             if (reinterpret) tex_upgrade(&image, base, want | MTLTextureUsageShaderAtomic, b->dpf == NVN_DPF_UINT ? MTLPixelFormatR32Uint : MTLPixelFormatR32Sint);
             else tex_upgrade(&image, base, want, base.pixelFormat);
-            args_dirty_all();
+            args_dirty_all_tag(GG_REGSEEN);   // Wave 13M tag (image object upgraded)
         }
     }
     os_unfair_lock_unlock(&g_rmu);
@@ -20944,15 +21018,37 @@ static int fb_image_view(int tid, const nvn_rbind *b, id<MTLTexture> t) {
     return b->dtt == MTLTextureType2D && t.textureType == MTLTextureType2D && t.mipmapLevelCount == 1 &&
            (b->dpf == NVN_DPF_FLOAT || mtl_pf_dpf(registered.pixelFormat) == b->dpf);
 }
-static uint64_t g_args_reg_seen, g_args_dirty_seen, g_args_ser_seen, g_args_sparse_seen;
+static uint64_t g_args_reg_seen, g_args_dirty_seen, g_args_ser_seen, g_args_sparse_seen, g_args_pool_seen;
+static uint64_t g_args_rgen_gen;   // Wave 13M: generation of reg/dirty/ser-only changes (RID-encoding shaders gate on it via ab_rgen; g_args_ggen is NOT bumped - see args_sync_dirty)
+static uint64_t g_args_rgen_reg_gen, g_args_rgen_ser_gen;   // Wave 13S: the reg+dirty and ser arms split out (equal to g_args_rgen_gen when their arm last fired): ser-only changes enter encode_args_patch for zero-copy revalidation instead of slow
 // A reused block holds resource IDs: it is stale after a registration change, a guest write, or a serial's Metal object replaced (g_ser_gen: an upgraded or re-uploaded packaged texture,
-// an alias taken or evicted) with the same program and bindings (MacNativeGames e49aa55)
+// an alias taken or evicted) with the same program and bindings (MacNativeGames e49aa55).
+// Wave 13M split (log 4_3: GG_REGSEEN was 72.8% of ggen misses, ~690 draws/frame): pool-buffer addresses (CBUF/SSBO slots) and
+// sparse length tables only move when g_pool_gen / the sparse generation moves (pool add/retire/chunk-merge bump g_pool_gen), so
+// those still dirty every stage generically; a reg/dirty/ser-only change bumps just g_args_rgen_gen (+ the combined gen/ngen other
+// caches key on), and only shaders that encode a RID directly (ab_has_rid) fall to it - pool/handle-table shaders already gate on
+// g_pool_snap_gen/g_htab_snap_gen. Wave 13L's caution (reg/ser also retire CBUF/SSBO pool addresses) is covered by the pool arm:
+// every pool chunk retirement bumps g_pool_gen before any block can reuse the address.
+// Wave 13N: the ser arm reads g_ser_live_gen, not g_ser_gen: brand-new serials' first publications and idle
+// ghost trims bump g_ser_gen (111k-125k firings/300f in log.prev) but cannot change any live RID in a block
+// encoded this submission; only replaced/removed live resolutions, alias evictions/takeovers, pin swaps and
+// epochs bump the live generation (nvn_owner.h). g_ser_gen itself still drives ser_sync/treg/htab/pool caches.
 static inline __attribute__((always_inline)) void args_sync_dirty(void) {
-    uint64_t reg = atomic_load_explicit(&g_reg_gen, memory_order_relaxed), dirty = nvn_dirty_now(), ser = atomic_load_explicit(&g_ser_gen, memory_order_relaxed);
-    uint64_t sparse = nvn_sparse_gen();
-    if (__builtin_expect(reg != g_args_reg_seen || dirty != g_args_dirty_seen || ser != g_args_ser_seen || sparse != g_args_sparse_seen, 0)) {
+    uint64_t reg = atomic_load_explicit(&g_reg_gen, memory_order_relaxed), dirty = nvn_dirty_now(), ser = atomic_load_explicit(&g_ser_live_gen, memory_order_relaxed);
+    uint64_t sparse = nvn_sparse_gen(), pool = atomic_load_explicit(&g_pool_gen, memory_order_relaxed);
+    int regchg = reg != g_args_reg_seen, dirtchg = dirty != g_args_dirty_seen, serchg = ser != g_args_ser_seen;
+    int poolchg = pool != g_args_pool_seen, sparsechg = sparse != g_args_sparse_seen;
+    if (__builtin_expect(regchg || dirtchg || serchg || poolchg || sparsechg, 0)) {
         atomic_thread_fence(memory_order_acquire);
-        g_args_reg_seen = reg; g_args_dirty_seen = dirty; g_args_ser_seen = ser; g_args_sparse_seen = sparse; args_dirty_all_tag(GG_REGSEEN);   // Wave 13L tag (narrowing deferred: reg/ser also retire CBUF/SSBO pool addresses - see CODE_CHANGES)
+        g_args_reg_seen = reg; g_args_dirty_seen = dirty; g_args_ser_seen = ser; g_args_sparse_seen = sparse; g_args_pool_seen = pool;
+        if (poolchg || sparsechg) args_dirty_all_tag(poolchg ? GG_POOL : GG_SPARSE);   // pool arm: generic dirty (covers CBUF/SSBO pool addresses + sblen sparse tables)
+        else {
+            uint64_t seq = ++g_args_seq; g_args_rgen_gen = seq;
+            if (regchg || dirtchg) g_args_rgen_reg_gen = seq;   // Wave 13S: arms split (stamped per-block as ab_rgen_reg/ab_rgen_ser)
+            if (serchg) g_args_rgen_ser_gen = seq;
+            for (int st = 0; st < NVN_RESOURCE_STAGES; st++) { g_args_gen[st] = seq; g_args_ngen[st] = seq; }   // combined gens other caches key on; ggen/kgen untouched
+            if (rprof_enabled()) { g_rprof.arg_rgen_why[0] += regchg; g_rprof.arg_rgen_why[1] += dirtchg; g_rprof.arg_rgen_why[2] += serchg; }
+        }
     }
 }
 static int g_args_hull;   // nonzero: stage 3 is a hull shader run as a kernel (nvn_tess.inc), not a task shader: its arguments go to the compute table
@@ -22002,32 +22098,67 @@ static __attribute__((noinline)) int args_cbuf_only_init(__unsafe_unretained NvS
 // UBO-pointer (TEXU/SAMPU/TBUFU/SBUFU/IMGU) and driver-table-array kinds are excluded: pool generations,
 // the patch_cb widening and generic dirties cover theirs. SAMPT's sampler comes from the texture handle
 // (kind 0); SAMPD reads both slot arrays (kinds 0+1); TEXA/SAMPA keep the conservative bit of their slot type.
+// Wave 13N: the texture slot a c2 handle word at byte off reads (c2_handle's own mapping, above): combined
+// slots 0..40 from the TEX table, separate slots NVN_SEPTEX_SLOT0.. from the SEPTEX table; -1 outside both
+// (a sampler-table word, or unaligned). TEXA/SAMPA elements are consecutive c2 words, hence consecutive slots.
+static inline int c2_tex_slot0(uint32_t off) {
+    if (off >= DMSH_C2_TEX && off < DMSH_C2_SEPTEX && !((off - DMSH_C2_TEX) % DMSH_C2_ROW)) return (int)((off - DMSH_C2_TEX) / DMSH_C2_ROW);
+    if (off >= DMSH_C2_SEPTEX && off < DMSH_C2_SAMP && !((off - DMSH_C2_SEPTEX) % DMSH_C2_ROW)) return NVN_SEPTEX_SLOT0 + (int)((off - DMSH_C2_SEPTEX) / DMSH_C2_ROW);
+    return -1;
+}
+static inline void tex_mask_set_range(uint64_t m[4], int lo, int n) {   // slots lo..lo+n-1 within NTEX (callers bound n)
+    for (int s = lo; s < lo + n && s < NTEX; s++) if (s >= 0) m[s >> 6] |= 1ull << (s & 63);
+}
 static __attribute__((noinline)) void args_kind_mask_build(__unsafe_unretained NvShader *sh) {
-    uint8_t mask = 0; uint64_t texm = 0; uint16_t sbm = 0; uint8_t texhi = 0, sbhi = 0, push = 0;
+    uint8_t mask = 0; uint64_t texm[4] = {0, 0, 0, 0}; uint16_t sbm = 0; uint8_t texhi = 0, thiwhy = 0, sbhi = 0, push = 0, rid = 0, hasrw = 0;
     for (int i = 0; i < sh->rf.nb; i++) { const nvn_rbind *b = &sh->rf.b[i]; switch (b->kind) {
-        case NVN_RB_TEX: case NVN_RB_TBUF: mask |= 1u << 0; if (b->reg < 64) texm |= 1ull << b->reg; else texhi = 1; break;
-        case NVN_RB_TEXD: case NVN_RB_TEXA: mask |= 1u << 0; texhi = 1; break;   // dynamic slot arrays: stage-wide kind gen still decides
-        case NVN_RB_SAMPT: mask |= 1u << 0; if (b->reg < 64) texm |= 1ull << b->reg; else texhi = 1; break;
-        case NVN_RB_SAMP: case NVN_RB_SAMPI: case NVN_RB_SAMPA: mask |= 1u << 1; break;
-        case NVN_RB_SAMPD: mask |= (1u << 0) | (1u << 1); texhi = 1; break;
-        case NVN_RB_SBUFP: mask |= 1u << 2; if (b->reg < 16) sbm |= (uint16_t)(1u << b->reg); else sbhi = 1; break;
-        case NVN_RB_IMG: mask |= 1u << 3; break;
+        // Wave 13N: slots 0..NTEX-1 all tracked (was reg<64, so every UE separate bind at 128+ set texhi - t_hi == t in log.prev). reg >= NTEX keeps the stage-wide fallback (thi_why 0).
+        case NVN_RB_TEX: case NVN_RB_TBUF: mask |= 1u << 0; rid = 1; if (b->reg < NTEX) texm[b->reg >> 6] |= 1ull << (b->reg & 63); else if (!texhi) { texhi = 1; thiwhy = 0; } break;
+        case NVN_RB_SAMPT: mask |= 1u << 0; rid = 1; if (b->reg < NTEX) texm[b->reg >> 6] |= 1ull << (b->reg & 63); else if (!texhi) { texhi = 1; thiwhy = 0; } break;
+        case NVN_RB_TEXD: {   // element k reads combined slot k, else separate slot NVN_SEPTEX_SLOT0+k (k < 128; past that the dummy): track both slots per element (thi_why 1 never fires - the range is static)
+            mask |= 1u << 0; rid = 1; int n = b->n < 128 ? b->n : 128;
+            for (int k = 0; k < n; k++) { texm[k >> 6] |= 1ull << (k & 63); int s2 = NVN_SEPTEX_SLOT0 + k; texm[s2 >> 6] |= 1ull << (s2 & 63); }
+            break; }
+        case NVN_RB_TEXA: {   // element k = the texture of the c2 word at off+8k = slot c2_tex_slot0(off)+k: track the exact slot range (unmappable/overflowing ranges keep texhi, thi_why 2)
+            mask |= 1u << 0; rid = 1; int s0 = c2_tex_slot0(b->off);
+            if (s0 >= 0 && s0 + b->n <= NTEX) tex_mask_set_range(texm, s0, b->n);
+            else if (!texhi) { texhi = 1; thiwhy = 2; }
+            break; }
+        case NVN_RB_SAMP: case NVN_RB_SAMPI: mask |= 1u << 1; rid = 1; break;
+        case NVN_RB_SAMPA: {   // samplers of c2 words at off+8k (kind 1); over the texture tables the sampler follows the combined handle, so its tex slots join kind 0 too
+            mask |= 1u << 1; rid = 1; int s0 = c2_tex_slot0(b->off);
+            if (s0 >= 0 && s0 + b->n <= NTEX) { mask |= 1u << 0; tex_mask_set_range(texm, s0, b->n); }
+            break; }
+        case NVN_RB_SAMPD: {   // element k: separate sampler slot k (kind 1), else the combined handle of tex slot k (kind 0 per-slot over 0..n-1, thi_why 3 never fires)
+            mask |= (1u << 0) | (1u << 1); rid = 1; tex_mask_set_range(texm, 0, b->n < NTEX ? b->n : NTEX); break; }
+        case NVN_RB_SBUFP: mask |= 1u << 2; if (b->reg < 16) sbm |= (uint16_t)(1u << b->reg); else sbhi = 1; if (b->rw && !(b->reg < 32 && (sh->sb_ro >> b->reg & 1))) hasrw = 1; break;
+        case NVN_RB_IMG: mask |= 1u << 3; rid = 1; if (b->rw) hasrw = 1; break;
+        case NVN_RB_TEXU: case NVN_RB_TBUFU: case NVN_RB_SAMPU: rid = 1; break;   // Wave 13M: UBO/push-handle kinds encode a RID directly too (their contents gate on ugen/pushgen via args_noncb_clean)
+        case NVN_RB_IMGU: rid = 1; if (b->rw) hasrw = 1; break;
         case NVN_RB_PUSH: case NVN_RB_SBUFQ: push = 1; break;   // Wave 13L: push-constant readers (SBUFQ resolves its handle from push)
         default: break;
     } }
-    sh->ab_kind_mask = mask; sh->ab_kind_built = 1; sh->ab_tex_mask = texm; sh->ab_tex_hi = texhi; sh->ab_ssbo_mask = sbm; sh->ab_ssbo_hi = sbhi; sh->ab_push = push;
+    for (int w = 0; w < 4; w++) sh->ab_tex_mask[w] = texm[w];
+    sh->ab_kind_mask = mask; sh->ab_kind_built = 1; sh->ab_tex_hi = texhi; sh->ab_tex_hi_why = thiwhy; sh->ab_ssbo_mask = sbm; sh->ab_ssbo_hi = sbhi; sh->ab_push = push; sh->ab_has_rid = rid; sh->ab_has_rw = hasrw;
+    if (texhi && rprof_enabled()) g_rprof.arg_thi_why[thiwhy]++;   // Wave 13N: prove which kind still trips t_hi on the next capture
+}
+// Wave 13N: any tracked tex slot bound after ab_kgen[0]? (the kind-0 per-slot test, shared by gen_ok/gen_why)
+static inline __attribute__((always_inline)) int tex_slots_changed(__unsafe_unretained NvShader *sh, int nvn_stage) {
+    for (int w = 0; w < 4; w++) for (uint64_t tm = sh->ab_tex_mask[w]; tm; tm &= tm - 1) if (g_tex_sgen[nvn_stage][(w << 6) + __builtin_ctzll(tm)] > sh->ab_kgen[0]) return 1;
+    return 0;
 }
 // The generation gate, per kind: no generic dirty since the block was written, and every bind class the
 // shader reads still at its encoded generation. A bindless-only shader (mask 0) is never invalidated by
 // OP_BIND_TEX/SAMP/SSBO/IMG churn on its stage; generic dirties (program/pool/fb/drain) still are.
-static inline __attribute__((always_inline)) int args_gen_why(__unsafe_unretained NvShader *sh, int nvn_stage) {   // Wave 13K: 0 generic dirty, 1..4 the kind that fired, -1 current (miss path only); Wave 13L: 5 push, kinds 0/2 per-slot
+static inline __attribute__((always_inline)) int args_gen_why(__unsafe_unretained NvShader *sh, int nvn_stage) {   // Wave 13K: 0 generic dirty, 1..4 the kind that fired, -1 current (miss path only); Wave 13L: 5 push, kinds 0/2 per-slot; Wave 13M: 6 rgen
     if (sh->ab_ggen != g_args_ggen[nvn_stage]) return 0;
     if (!sh->ab_kind_built) args_kind_mask_build(sh);
+    if (sh->ab_has_rid && sh->ab_rgen != g_args_rgen_gen) return 6;
     if (sh->ab_push && sh->ab_pushgen != g_args_pgen[nvn_stage]) return 5;
     for (unsigned m = sh->ab_kind_mask; m; m &= m - 1) { int k = __builtin_ctz(m);
         if (k == 0 && sh->ab_kgen[0] != g_args_kgen[nvn_stage][0]) {
             if (sh->ab_tex_hi) return 1;
-            for (uint64_t tm = sh->ab_tex_mask; tm; tm &= tm - 1) if (g_tex_sgen[nvn_stage][__builtin_ctzll(tm)] > sh->ab_kgen[0]) return 1;
+            if (tex_slots_changed(sh, nvn_stage)) return 1;   // Wave 13N: slots 0..NTEX-1
             continue; }
         if (k == 2 && sh->ab_kgen[2] != g_args_kgen[nvn_stage][2]) {
             if (sh->ab_ssbo_hi) return 3;
@@ -22039,11 +22170,12 @@ static inline __attribute__((always_inline)) int args_gen_why(__unsafe_unretaine
 static inline __attribute__((always_inline)) int args_gen_ok(__unsafe_unretained NvShader *sh, int nvn_stage) {
     if (__builtin_expect(!sh->ab_kind_built, 0)) args_kind_mask_build(sh);
     if (sh->ab_ggen != g_args_ggen[nvn_stage]) return 0;
+    if (__builtin_expect(sh->ab_has_rid && sh->ab_rgen != g_args_rgen_gen, 0)) return 0;   // Wave 13M: reg/dirty/ser-only change - RID shaders re-encode, the rest reuse
     if (sh->ab_push && sh->ab_pushgen != g_args_pgen[nvn_stage]) return 0;   // Wave 13L: push constants on their own generation
     for (unsigned m = sh->ab_kind_mask; m; m &= m - 1) { int k = __builtin_ctz(m);
-        if (k == 0 && sh->ab_kgen[0] != g_args_kgen[nvn_stage][0]) {   // Wave 13L: only the tex slots this shader reads
+        if (k == 0 && sh->ab_kgen[0] != g_args_kgen[nvn_stage][0]) {   // Wave 13L: only the tex slots this shader reads; Wave 13N: all NTEX slots
             if (sh->ab_tex_hi) return 0;
-            for (uint64_t tm = sh->ab_tex_mask; tm; tm &= tm - 1) if (g_tex_sgen[nvn_stage][__builtin_ctzll(tm)] > sh->ab_kgen[0]) return 0;
+            if (tex_slots_changed(sh, nvn_stage)) return 0;
             continue; }
         if (k == 2 && sh->ab_kgen[2] != g_args_kgen[nvn_stage][2]) {   // Wave 13L: only the SSBO regs it reads (g_ssbo_sgen exists)
             if (sh->ab_ssbo_hi) return 0;
@@ -22053,15 +22185,18 @@ static inline __attribute__((always_inline)) int args_gen_ok(__unsafe_unretained
     return 1;
 }
 static __attribute__((noinline)) void args_noncb_mask_build(__unsafe_unretained NvShader *sh) {
-    uint16_t mask = 0; int ok = 1;
+    uint16_t mask = 0, hard = 0, patchm = 0; int ok = 1, hard_ok = 1;   // Wave 13Q: split patchable (TEXH/SAMPH/UBOP, re-resolved by encode_args_patch) from hard kinds
     for (int i = 0; i < sh->rf.nb; i++) { const nvn_rbind *b = &sh->rf.b[i];
         switch (b->kind) {
-            case NVN_RB_TEXH: case NVN_RB_SAMPH: case NVN_RB_TBUFU: case NVN_RB_SBUFU: case NVN_RB_TEXU: case NVN_RB_SAMPU: case NVN_RB_IMGU: case NVN_RB_UBOP:
-                if (b->reg < 16) mask |= (uint16_t)(1u << b->reg); else ok = 0;
+            case NVN_RB_TEXH: case NVN_RB_SAMPH: case NVN_RB_UBOP: case NVN_RB_TEXU:   // Wave 13S: TEXU joins the patchable kinds (patch_texu_rid below); full mask unchanged for patch_cb
+                if (b->reg < 16) { mask |= (uint16_t)(1u << b->reg); patchm |= (uint16_t)(1u << b->reg); } else ok = 0;
+                break;
+            case NVN_RB_TBUFU: case NVN_RB_SBUFU: case NVN_RB_SAMPU: case NVN_RB_IMGU:
+                if (b->reg < 16) { mask |= (uint16_t)(1u << b->reg); hard |= (uint16_t)(1u << b->reg); } else { ok = 0; hard_ok = 0; }
                 break;
             default: break;
         } }
-    sh->ab_noncb_mask = mask; sh->ab_noncb_ok = (uint8_t)ok; sh->ab_noncb_built = 1;
+    sh->ab_noncb_mask = mask; sh->ab_noncb_hard_mask = hard; sh->ab_noncb_patch_mask = patchm; sh->ab_noncb_ok = (uint8_t)ok; sh->ab_noncb_hard_ok = (uint8_t)hard_ok; sh->ab_noncb_built = 1;
 }
 // True when, besides plain CBUFs, nothing the copied block holds has changed: the caller already
 // proved ab_gen (tex/samp/ssbo/img binds), scope and pool/htab gens; here the UBOs behind the
@@ -22073,6 +22208,17 @@ static inline __attribute__((always_inline)) int args_noncb_clean(__unsafe_unret
     if (!sh->ab_noncb_built) args_noncb_mask_build(sh);
     if (!sh->ab_noncb_ok) return 0;
     for (unsigned m = sh->ab_noncb_mask; m; m &= m - 1) if (g_ubo_sgen[nvn_stage][__builtin_ctz(m)] > sh->ab_ugen) return 0;
+    return 1;
+}
+// Wave 13Q: as args_noncb_clean, but only the hard kinds' UBOs must be at their encoded generations -
+// TEXH/SAMPH/UBOP UBO changes are re-resolved by encode_args_patch itself (dirty_ncb), so they no
+// longer bail the whole patch to slow (163-216k patch_bail noncb / 300f in log 6_2).
+static inline __attribute__((always_inline)) int args_noncb_hard_clean(__unsafe_unretained NvShader *sh, int nvn_stage) {
+    if (g_res_check_on) return 0;
+    if (sh->ab_epoch != g_arena_epoch) return 0;
+    if (!sh->ab_noncb_built) args_noncb_mask_build(sh);
+    if (!sh->ab_noncb_hard_ok) return 0;
+    for (unsigned m = sh->ab_noncb_hard_mask; m; m &= m - 1) if (g_ubo_sgen[nvn_stage][__builtin_ctz(m)] > sh->ab_ugen) return 0;
     return 1;
 }
 static inline __attribute__((always_inline)) int args_cbuf_only(__unsafe_unretained NvShader *sh) {
@@ -22114,9 +22260,9 @@ typedef struct {
     uint64_t scene, parameters, errors, instance_sbt, bank0, bank3;
     uint8_t image_class[DMSH_RT_IMAGE_SLOTS]; // float0, signed1, unsigned2, unbound/unsupported3.
 } rt_argument_values;
-static int encode_args_full_inner(__unsafe_unretained id<MTLCommandEncoder> en, __unsafe_unretained NvShader *sh, int nvn_stage, int metal_vertex, const rt_argument_values *rt, int synced);
+static int encode_args_full_inner(__unsafe_unretained id<MTLCommandEncoder> en, __unsafe_unretained NvShader *sh, int nvn_stage, int metal_vertex, const rt_argument_values *rt, int synced, int allow_patch);
 static int encode_args_full(__unsafe_unretained id<MTLCommandEncoder> en, __unsafe_unretained NvShader *sh, int nvn_stage, int metal_vertex, const rt_argument_values *rt) {
-    return encode_args_full_inner(en, sh, nvn_stage, metal_vertex, rt, 0);
+    return encode_args_full_inner(en, sh, nvn_stage, metal_vertex, rt, 0, 1);   // Wave 13O: direct full encodes get their one patch attempt inside
 }
 static int encode_args_(__unsafe_unretained id<MTLCommandEncoder> en, __unsafe_unretained NvShader *sh, int nvn_stage, int metal_vertex) {
     return encode_args_full(en, sh, nvn_stage, metal_vertex, NULL);
@@ -22140,10 +22286,11 @@ static void args_check_addresses(const nvn_refl *rf, const uint64_t *slots, size
 }
 static __attribute__((noinline)) void ab_ix_build(__unsafe_unretained NvShader *sh) {
     int n = 0; uint16_t cb_mask = 0; uint8_t has_cbs = 0, cb_other = 0;
-    int direct = 1, cbs_n = 0;
+    int direct = 1, cbs_n = 0, tb_aid = 255, tb_n = 0;   // Wave 13O: the single TBIAS binding's arg slot, for encode_args_patch's table rewrite
     memset(sh->ab_cb_bix, 0xff, sizeof sh->ab_cb_bix); sh->ab_cbs_aid = 0xff;
     for (int i = 0; i < sh->rf.nb && n <= (int)sizeof sh->ab_ix; i++) {
         int k = sh->rf.b[i].kind;
+        if (k == NVN_RB_TBIAS) { if (tb_n == 0 && sh->rf.b[i].aid < 255) tb_aid = sh->rf.b[i].aid; tb_n++; continue; }
         if (k == NVN_RB_CBUF || k == NVN_RB_CBSIZE) {
             if (n < (int)sizeof sh->ab_ix) sh->ab_ix[n] = (uint8_t)i;
             n++;
@@ -22164,6 +22311,7 @@ static __attribute__((noinline)) void ab_ix_build(__unsafe_unretained NvShader *
     }
     if (n > (int)sizeof sh->ab_ix) direct = 0;
     sh->ab_cb_mask = cb_mask; sh->ab_has_cbsize = has_cbs; sh->ab_cb_other = cb_other; sh->ab_cb_direct = (uint8_t)direct;
+    sh->ab_tbias_aid = (uint8_t)tb_aid; sh->ab_tbias_ok = (sh->rf.tbias_n > 0 && tb_n == 1 && tb_aid < 255) ? 1 : 0;   // Wave 13O
     sh->ab_np = n > (int)sizeof sh->ab_ix ? 0xff : (uint8_t)(n + 1);
 }
 static __attribute__((noinline)) void ab_gix_build(__unsafe_unretained NvShader *sh) {
@@ -22195,7 +22343,7 @@ static __attribute__((noinline)) int encode_args_patch_cb(__unsafe_unretained id
         }
         if (!dirty_cb && !cbs_dirty) {
             bind_args(en, nvn_stage, metal_vertex, sh->ab_buf, sh->ab_gpu, sh->ab_off, sh->rf.abi);
-            sh->ab_ugen = g_args_ugen[nvn_stage];
+            sh->ab_ugen = g_args_ugen[nvn_stage]; sh->ab_rgen = g_args_rgen_gen; sh->ab_rgen_reg = g_args_rgen_reg_gen; sh->ab_rgen_ser = g_args_rgen_ser_gen; sh->ab_pass = g_pass.serial; sh->ab_binst = g_draw_binst;   // Wave 13M; Wave 13N: bound in this pass now
             g_stat_args_reuse++;
             return 1;
         }
@@ -22233,15 +22381,462 @@ static __attribute__((noinline)) int encode_args_patch_cb(__unsafe_unretained id
             za_check(p[b->aid], "argument block address slot", b->aid); }
     }
     bind_args(en, nvn_stage, metal_vertex, ab, ab_gpu, off, sh->rf.abi);
-    sh->ab_buf = ab; sh->ab_cpu = at.cpu; sh->ab_gpu = ab_gpu; sh->ab_off = off; sh->ab_sub = g_sub_serial; sh->ab_epoch = g_arena_epoch; sh->ab_npend = g_npend; sh->ab_ubd_ver = g_ubd_ver; sh->ab_ugen = g_args_ugen[nvn_stage]; sh->ab_cbs_gen = g_cbsize_gen[nvn_stage]; sh->ab_cbs_epoch = g_arena_epoch; sh->ab_ggen = g_args_ggen[nvn_stage]; sh->ab_pushgen = g_args_pgen[nvn_stage]; for (int k = 0; k < 4; k++) sh->ab_kgen[k] = g_args_kgen[nvn_stage][k];   // Wave 13J: per-kind generations too (the gate proved them current; patch_cb keeps ab_gen itself untouched); Wave 13L: push generation
+    sh->ab_buf = ab; sh->ab_cpu = at.cpu; sh->ab_gpu = ab_gpu; sh->ab_off = off; sh->ab_sub = g_sub_serial; sh->ab_epoch = g_arena_epoch; sh->ab_npend = g_npend; sh->ab_ubd_ver = g_ubd_ver; sh->ab_ugen = g_args_ugen[nvn_stage]; sh->ab_cbs_gen = g_cbsize_gen[nvn_stage]; sh->ab_cbs_epoch = g_arena_epoch; sh->ab_ggen = g_args_ggen[nvn_stage]; sh->ab_pushgen = g_args_pgen[nvn_stage]; sh->ab_rgen = g_args_rgen_gen; sh->ab_rgen_reg = g_args_rgen_reg_gen; sh->ab_rgen_ser = g_args_rgen_ser_gen; for (int k = 0; k < 4; k++) sh->ab_kgen[k] = g_args_kgen[nvn_stage][k];   // Wave 13M: rgen at encode   // Wave 13J: per-kind generations too (the gate proved them current; patch_cb keeps ab_gen itself untouched); Wave 13L: push generation
+    sh->ab_pass = g_pass.serial; sh->ab_binst = g_draw_binst;   // Wave 13N: bound in this pass/base instance (the gate proved them current for drv_read[0])
     g_args_wrote[nvn_stage] = g_args_seq;   // pass, base instance, pool and binding generations are the ones the copied block was encoded for
     g_stat_args_patch++;
     return 1;
 }
+// Wave 13N: scope is the submission, not the pass (log.prev: GG_PASS dirtied every stage at ~85 pass opens/frame,
+// 89% of ggen misses, and pinned st5 at 98% compute misses). A block's contents depend on bindings (gen gates),
+// pool/htab snapshots (pgen/hgen gates), the arena epoch and pending writes - never on which pass binds it:
+// bind_args rewrites the encoder's table on every hit, fast or patch. Compute (st5) drops the pass test entirely
+// (a render-pass open changes no compute binding; ab_sub/ab_epoch/ab_npend/ab_ubd_ver fence the submission).
+// Graphics stages reuse across passes of the same submission except: feedback-encoded blocks (ab_fb_used) and
+// draws under active feedback (g_fb_n / the pool sequence for this draw), writable SSBO/IMG shaders (their
+// hazard notes are replayed per pass by a fresh encode), and drv_read[0] at a new base instance. Same-pass
+// reuse keeps the old test; fb activation still dirties ggen (GG_FB in fb_prepare), so a block encoded before
+// activation cannot fast-hit under substitution.
+static inline __attribute__((always_inline)) int args_scope_fail(int why) { if (rprof_enabled()) g_rprof.arg_scope_why[why]++; return 0; }   // Wave 13S: counted only on failure (cold); buckets SCP_* (above, with the GG tags)
 static inline __attribute__((always_inline)) int args_scope_ok(__unsafe_unretained NvShader *sh, int nvn_stage) {
-    if (nvn_stage == 5)
-        return !sh->rf.drv_read[0] && !g_pend_over && sh->ab_sub && sh->ab_sub == g_sub_serial && sh->ab_pass == g_pass.serial && sh->ab_epoch == g_arena_epoch && sh->ab_npend == g_npend && sh->ab_ubd_ver == g_ubd_ver;
-    return sh->ab_pass == g_pass.serial && !(sh->rf.drv_read[0] && sh->ab_binst != g_draw_binst);
+    // Wave 13S: sequential form of the former single-expression test (identical semantics), failures attributed to arg_scope_why
+    if (nvn_stage == 5) {
+        if (sh->rf.drv_read[0]) return args_scope_fail(SCP_DRV0);
+        if (g_pend_over || sh->ab_npend != g_npend) return args_scope_fail(SCP_NPEND);
+        if (!sh->ab_sub || sh->ab_sub != g_sub_serial) return args_scope_fail(SCP_SUB);
+        if (sh->ab_epoch != g_arena_epoch) return args_scope_fail(SCP_EPOCH);
+        if (sh->ab_ubd_ver != g_ubd_ver) return args_scope_fail(SCP_UBD);
+        return 1;
+    }
+    if (sh->ab_pass == g_pass.serial)
+        return !(sh->rf.drv_read[0] && sh->ab_binst != g_draw_binst) ? 1 : args_scope_fail(SCP_BINST);
+    if (g_pend_over || sh->ab_npend != g_npend) return args_scope_fail(SCP_NPEND);
+    if (!sh->ab_sub || sh->ab_sub != g_sub_serial) return args_scope_fail(SCP_SUB);
+    if (sh->ab_epoch != g_arena_epoch) return args_scope_fail(SCP_EPOCH);
+    if (sh->ab_ubd_ver != g_ubd_ver) return args_scope_fail(SCP_UBD);
+    if (sh->ab_fb_used || g_fb_n || g_fb_pool_seq == g_draw_seq) return args_scope_fail(SCP_FB);
+    if (sh->ab_has_rw) return args_scope_fail(SCP_RW);
+    if (sh->rf.drv_read[0] && sh->ab_binst != g_draw_binst) return args_scope_fail(SCP_BINST);
+    return 1;
+}
+// Wave 13S: the f1d-rows resolve shared by patch_tex_rid and patch_texu_rid (Wave 13P tbias semantics):
+// tbx==0 binds slow's bias_mode-0 lead-shifted view and writes nothing; tbx!=0 captures {lead, tail} through
+// a 2-word temp bias (tb.n=1 bounds the capture). 1 = rows RID in *out_rid, 0 = bail to slow.
+static inline __attribute__((always_inline)) int patch_rows_rid(int tid, __unsafe_unretained id<MTLTexture> t, const nvn_rbind *b, uint64_t *out_rid, uint32_t *out_lead, uint32_t *out_tail) {
+    if (view_pool_on()) return 0;
+    uint64_t r2 = 0;
+    __unsafe_unretained id<MTLTexture> v;
+    if (!b->tbx) {
+        v = tbuf_rows_binding_fast(tid, t, b, 0, NULL, &r2, NULL);
+        if (!v) return 0;
+    } else {
+        uint32_t tb2[2] = {0, 0}; nvn_rbind tb = *b; tb.tbx = 1; tb.n = 1;
+        v = tbuf_rows_binding_fast(tid, t, &tb, 0, tb2, &r2, NULL);
+        if (!v) return 0;
+        if (out_lead) *out_lead = tb2[0];
+        if (out_tail) *out_tail = tb2[1];
+    }
+    *out_rid = r2; return 1;
+}
+// Wave 13M: resolve one dirty direct TEX slot to its RID with fast lookups only (the encode_args_slow TEX branch minus
+// upload/view-build/fb/ks side paths). 1 = *out is the slot value slow would write (dummy included), 0 = bail to slow.
+static inline __attribute__((always_inline)) int patch_tex_rid(const nvn_rbind *b, int nvn_stage, uint64_t *out, uint32_t *out_lead, uint32_t *out_tail) {
+    // Wave 13O: *out_lead = the tbias entry slow would write for this binding/element (0 on dummy paths, matching
+    // slow's zero-filled table); the caller rewrites that entry in the copied table. Remove the Wave 13N tbx bail:
+    // UE4's f1d vertex-pulling textures all carry tbx and were 100% of patch tx's res bails in log 5_3.
+    // Wave 13P: *out_tail = slow's second tbias word for a wrapped-1D (f1d rows) binding - the logical width
+    // (t.width - lead) slow's rows fast path writes into its tail group, tbias[tbx-1+k + (n?n:1)] (the table is
+    // tbias_n single words: a lead group then a tail group, not interleaved pairs; dmsh_abi.h DMSH_TBIAS_BANK).
+    // 13O dropped it, leaving the snapshot's stale tail in place across a rebind (melted faces/black planters).
+    if (out_lead) *out_lead = 0;
+    if (out_tail) *out_tail = 0;
+    int tid = bound_tex_id(bound_tex(nvn_stage, b->reg));
+    if (tid < 0) { *out = g_dummy_tex_rid[b->dtt % DMY_NT][b->dpf & 3]; return 1; }
+    void *tv = NULL; uint8_t vtt = 0; uint32_t vpf = 0; uint64_t trid = tex_fast_rid_meta(tid, &tv, &vtt, &vpf);
+    __unsafe_unretained id<MTLTexture> t = (__bridge id<MTLTexture>)tv;
+    if (!t || !trid) return 0;   // unready descriptor (needs upload or a view build): slow
+    if (tv && vtt == MTLTextureTypeTextureBuffer && tid >= 0 && tid < g_ntreg && g_treg[tid].tvp_base_slot1 && tv == g_treg[tid].tvp_buf_bk) return 0;   // tvp_tbuf: slow's buffer path
+    if (!treg_fam_valid(tid, t)) { *out = g_dummy_tex_rid[b->dtt % DMY_NT][b->dpf & 3]; return 1; }   // slow: fam-invalid reads the dummy
+    if (vtt == MTLTextureTypeTextureBuffer && b->dtt == MTLTextureType2D && b->f1d) {
+        return patch_rows_rid(tid, t, b, out, out_lead, out_tail);   // Wave 13S: shared rows resolve (13P semantics in the helper)
+    }
+    if (vtt != b->dtt) return 0;   // type-fit view build: slow
+    if (b->dpf == NVN_DPF_FLOAT && mtl_pf_dpf((MTLPixelFormat)vpf) != NVN_DPF_FLOAT) return 0;   // float-fit view: slow
+    if (vtt == MTLTextureTypeTextureBuffer && b->dtt == MTLTextureTypeTextureBuffer) {
+        if (b->tbx && b->kind != NVN_RB_TEX) { if (out_lead) *out_lead = tbuf_lead(tid, t); *out = trid; return 1; }   // Wave 13O: TEXD/TEXA buffer elements read in place with their lead (slow), no shadow; plain TEX shadows and never writes tbias. Wave 13P audit: slow writes only the lead here (no tail group for buffer-dtt elements), so *out_tail stays 0 and the caller writes none
+        if (view_pool_on()) return 0;
+        uint64_t r2 = trid; __unsafe_unretained id<MTLTexture> v = tbuf_shadow(tid, t, &r2);
+        if (!v) return 0;
+        *out = r2; return 1;
+    }
+    *out = trid; return 1;
+}
+// Wave 13M: resolve one dirty direct TBUF slot (the encode_args_slow TBUF branch, fast subset).
+static inline __attribute__((always_inline)) int patch_tbuf_rid(const nvn_rbind *b, int nvn_stage, uint64_t *out, uint32_t *out_lead) {
+    if (out_lead) *out_lead = 0;   // Wave 13O: dummy paths write no lead (slow's table entry stays 0)
+    int tid = bound_tex_id(bound_tex(nvn_stage, b->reg));
+    if (tid < 0) { *out = g_dummy_tbuf_rid[b->dpf & 3]; return 1; }
+    void *tv = NULL; uint8_t vtt = 0; uint64_t trid = tex_fast_rid_meta(tid, &tv, &vtt, NULL);
+    __unsafe_unretained id<MTLTexture> t = (__bridge id<MTLTexture>)tv;
+    if (!t || !trid) { *out = g_dummy_tbuf_rid[b->dpf & 3]; return 1; }   // slow dummies on the same lookup
+    if (tv && vtt == MTLTextureTypeTextureBuffer && tid >= 0 && tid < g_ntreg && g_treg[tid].tvp_base_slot1 && tv == g_treg[tid].tvp_buf_bk) return 0;
+    if (vtt != MTLTextureTypeTextureBuffer) { *out = g_dummy_tbuf_rid[b->dpf & 3]; return 1; }   // slow: a non-buffer in a buffer slot reads 0
+    if (b->tbx) { if (out_lead) *out_lead = tbuf_lead(tid, t); *out = trid; return 1; }   // Wave 13O: slow TBUF reads in place and writes the lead, no shadow (22919); was a bail. Wave 13P audit: TBUF takes no tail word in slow (single lead word at tbx-1), so the caller writes none
+    *out = trid;
+    if (view_pool_on()) { __unsafe_unretained id<MTLBuffer> sb = nil; (void)tbuf_shadow_rid(tid, t, out, &sb); }
+    else (void)tbuf_shadow(tid, t, out);
+    return 1;
+}
+// Wave 13S: resolve one dirty TEXU element (array k, or the single element when !b->n) with fast lookups
+// only - encode_args_slow's TEXU branches minus upload/view-build/fb side paths. 1 = *out is the slot value
+// slow would write (dummy included; *out_lead/*out_tail its tbias words on the rows path), 0 = bail to slow.
+static inline __attribute__((always_inline)) int patch_texu_rid(const nvn_rbind *b, int nvn_stage, int k, uint64_t *out, uint32_t *out_lead, uint32_t *out_tail) {
+    if (out_lead) *out_lead = 0;
+    if (out_tail) *out_tail = 0;
+    int tid = b->n ? ubo_tex_id(ubo_handle(nvn_stage, b->reg, b->off + 8 * k)) : ubo_tex_id(ubo_bind_handle(nvn_stage, b));
+    if (tid < 0 || tid >= g_ntreg || !g_treg_hot[tid].ok) { *out = g_dummy_tex_rid[b->dtt % DMY_NT][b->dpf & 3]; return 1; }   // slow array: other data, not a handle -> dummy; single: no fast view -> dummy (hot check is the array branch's; tex_fast below also nils unready)
+    void *tv = NULL; uint8_t vtt = 0; uint32_t vpf = 0; uint64_t trid = tex_fast_rid_meta(tid, &tv, &vtt, &vpf);
+    __unsafe_unretained id<MTLTexture> t = (__bridge id<MTLTexture>)tv;
+    if (!t || !trid) return 0;   // unready descriptor: slow builds/uploads
+    if (tv && vtt == MTLTextureTypeTextureBuffer && g_treg[tid].tvp_base_slot1 && tv == g_treg[tid].tvp_buf_bk) return 0;   // tvp_tbuf: slow's buffer path
+    if (!treg_fam_valid(tid, t)) { *out = g_dummy_tex_rid[b->dtt % DMY_NT][b->dpf & 3]; return 1; }   // slow: fam-invalid reads the dummy (both branches)
+    if (vtt == MTLTextureTypeTextureBuffer && b->dtt == MTLTextureType2D && (b->f1d || !b->n)) {   // array: f1d only; single TEXU: rows even without f1d (slow shared TEX branch)
+        uint64_t r2 = 0;
+        if (!patch_rows_rid(tid, t, b, &r2, out_lead, out_tail)) return 0;
+        *out = r2; return 1;
+    }
+    if (vtt != b->dtt) return 0;   // tex_fit_view build: slow
+    if (!b->n && b->dpf == NVN_DPF_FLOAT && mtl_pf_dpf((MTLPixelFormat)vpf) != NVN_DPF_FLOAT) return 0;   // single-branch float-fit view: slow (the array branch binds as-is)
+    if (vtt == MTLTextureTypeTextureBuffer && b->dtt == MTLTextureTypeTextureBuffer) {   // slow TEXU: shadow, never a tbias lead
+        if (view_pool_on()) return 0;
+        uint64_t r2 = trid; __unsafe_unretained id<MTLTexture> v = tbuf_shadow(tid, t, &r2);
+        if (!v) return 0;
+        *out = r2; return 1;
+    }
+    *out = trid; return 1;
+}
+// Wave 13M: widened patch - the block fails gens only on dirty direct TEX/TBUF slots (kind 0, per-slot) and/or dirty
+// SBUFP regs (kind 2, per-reg), everything else current. Copies ab_cpu and rewrites only the dirty CBUF/CBSIZE slots
+// (patch_cb's work) plus the resolved dirty TEX/TBUF/SSBO slots; rw SSBO hazard notes replay on success. Every dirty
+// slot is resolved BEFORE the new block is allocated, and any miss bails to encode_args_slow with no block writes and
+// no hazard notes (only idempotent cache fills inside the resolve helpers, which slow would do anyway).
+// Wave 13N (log.prev: patch tx/sb 0/0 - the gates below fired on everything): slots 0..NTEX-1 tracked per-slot
+// (TEXA/TEXD ranges included, TEXD/TEXA elements patch here), TEXU/TBUFU/SAMPU/IMGU copy under args_noncb_clean's
+// proof, TEXD/TEXA/SAMPD/SAMPA gated on dirty tex only, tbias per element (b->tbx), border on dirty tex, sblen on
+// dirty SSBO with the table rewritten when ab_sblen_ok. Bails counted feat/kind/thi/res.
+// Wave 13O (log 5_3: patch tx still 0 - the per-element tbx bail fired on every UE4 f1d texture): tbias patched
+// (resolvers return each dirty element's lead; the table is rewritten over the ab_tbias_cpu snapshot slow
+// stamps, dirty entries only). Bails split scope/noncb/bord/oth/kind/thi/tx/tb/sb/sparse.
+// Wave 13P (13O's tbias patch melted faces / blacked planters): slow's table is tbias_n single words - a lead
+// group (element k at tbx-1+k) then, for f1d rows only, a tail group at +(n?n:1) holding each element's logical
+// width. 13O forced tbx=1 (binding the root-offset bias_mode-1 view to tbx==0 shaders, which slow binds
+// bias_mode 0) and dropped the tail word (the snapshot's stale width clamped the new mesh's fetches). Both
+// words are now captured and rewritten (0/0 on dummy paths, as slow's zero-filled table); TBUF and buffer-dtt
+// TEXD/TEXA elements carry no tail word in slow and write none. slots[] also tags GPU addresses (SBUFP) vs
+// texture RIDs: za_check on a TEX/TBUF RID is a false "[RED] zero GPU address" (slow's args_check_addresses
+// gates on ZA_ADDR_KINDS, which excludes every texture kind).
+// Wave 13Q: TEXH/SAMPH/UBOP UBO changes re-resolve here instead of bailing noncb to slow (163-216k/300f):
+// hard_clean gates only the unpacked-array kinds; dirty TEXH/SAMPH slots re-resolve via htab_gpu under
+// g_rmu (its caller-held lock contract - slow and the other caller both hold it) with a snap-gen/arena
+// post-check, dirty UBOP slots mirror slow's SBUFP pool lookup incl. sbx sblen entries. The full noncb
+// mask still gates encode_args_patch_cb, so a TEXH-only change routes here, not to patch_cb.
+static __attribute__((noinline)) int encode_args_patch(__unsafe_unretained id<MTLCommandEncoder> en, __unsafe_unretained NvShader *sh, int nvn_stage, int metal_vertex) {
+    int bail = -1;   // Wave 13O: 0 scope, 1 noncb, 2 border/sblen, 3 other, 4 kind, 5 thi, 6 tex_miss, 7 tbuf_miss, 8 ssbo_miss, 9 sblen_sparse - counted in arg_patch_bail
+    uint32_t sblen_snap[DMSH_SBLEN_BYTES / 4]; uint32_t *sblen_new = NULL, *tbias_new = NULL;   // Wave 13N: sblen rewrite scratch; Wave 13O: tbias rewrite slice (set up below, used after the copy)
+    if (__builtin_expect((unsigned)nvn_stage >= NVN_RESOURCE_STAGES || !sh->ab_buf || !sh->ab_cpu || sh->rf.ngptr, 0)) return 0;
+    if (g_args_geo_only || g_res_check_on || g_fb_n || passdump() || g_ks_watch) { bail = 3; goto pb_out; }
+    if (!sh->ab_kind_built) args_kind_mask_build(sh);
+    if (sh->ab_ggen != g_args_ggen[nvn_stage]) { bail = 3; goto pb_out; }
+    int rgen_ser_dirty = 0;   // Wave 13S: only the live-serial arm moved (reg/dirty arms clean) - revalidate below instead of bailing to slow
+    if (sh->ab_has_rid && sh->ab_rgen != g_args_rgen_gen) {
+        if (sh->ab_rgen_reg != g_args_rgen_reg_gen) { bail = 3; goto pb_out; }   // a reg/dirty change can retire a RID this patch would copy: slow owns it
+        rgen_ser_dirty = 1;
+    }
+    if (sh->ab_push && sh->ab_pushgen != g_args_pgen[nvn_stage]) { bail = 3; goto pb_out; }
+    unsigned mask = sh->ab_kind_mask;
+    if ((mask & (1u << 1)) && sh->ab_kgen[1] != g_args_kgen[nvn_stage][1]) { bail = 4; goto pb_out; }
+    if ((mask & (1u << 3)) && sh->ab_kgen[3] != g_args_kgen[nvn_stage][3]) { bail = 4; goto pb_out; }
+    if (!args_scope_ok(sh, nvn_stage)) { bail = 0; goto pb_out; }
+    if (sh->ab_sbuf_epoch && sh->ab_sbuf_epoch != g_sbuf_epoch) { bail = 0; goto pb_out; }
+    if ((sh->rf.pool && sh->ab_pgen != g_pool_snap_gen) || (sh->rf.htab && sh->ab_hgen != g_htab_snap_gen)) { bail = 0; goto pb_out; }
+    if (!args_noncb_hard_clean(sh, nvn_stage)) {   // Wave 13Q: only hard kinds (TEXU/TBUFU/SAMPU/SBUFU/IMGU) gate here; TEXH/SAMPH/UBOP UBO changes are dirty_ncb below and re-resolve (was args_noncb_clean over the full mask)
+        if (rprof_enabled()) for (int i = 0; i < sh->rf.nb; i++) { const nvn_rbind *b = &sh->rf.b[i]; int w = b->kind == NVN_RB_TEXU ? 0 : b->kind == NVN_RB_SAMPU ? 1 : b->kind == NVN_RB_TBUFU ? 2 : b->kind == NVN_RB_SBUFU ? 3 : b->kind == NVN_RB_IMGU ? 4 : -1;   // Wave 13R: name the driving hard kind
+            if (w >= 0 && b->reg < 16 && g_ubo_sgen[nvn_stage][b->reg] > sh->ab_ugen) { g_rprof.arg_noncb_why[w]++; break; } }
+        bail = 1; goto pb_out;
+    }
+    uint64_t dirty_tex[4] = {0, 0, 0, 0}; int dirty_tx = 0;   // Wave 13N: slots 0..NTEX-1
+    if (mask & 1u) {
+        if (sh->ab_kgen[0] != g_args_kgen[nvn_stage][0]) {
+            if (sh->ab_tex_hi) { bail = 5; goto pb_out; }   // dynamic/out-of-mask reads: stage-wide gen decides; with kgen[0] current (an SSBO-only patch) the dynamic slots are unchanged and the copy below is safe
+            for (int w = 0; w < 4; w++) for (uint64_t tm = sh->ab_tex_mask[w]; tm; tm &= tm - 1) { int s = (w << 6) + __builtin_ctzll(tm); if (g_tex_sgen[nvn_stage][s] > sh->ab_kgen[0]) { dirty_tex[w] |= 1ull << (s & 63); dirty_tx = 1; } }
+        }
+    }
+    unsigned dirty_sb = 0;
+    if (mask & (1u << 2)) {
+        if (sh->ab_ssbo_hi && sh->ab_kgen[2] != g_args_kgen[nvn_stage][2]) { bail = 5; goto pb_out; }
+        if (sh->ab_kgen[2] != g_args_kgen[nvn_stage][2]) for (unsigned sm = sh->ab_ssbo_mask; sm; sm &= sm - 1) { int r = __builtin_ctz(sm); if (g_ssbo_sgen[nvn_stage][r] > sh->ab_kgen[2]) dirty_sb |= 1u << r; }
+    }
+    unsigned dirty_ncb = 0;   // Wave 13Q: UBO regs behind TEXH/SAMPH/UBOP bindings changed since this block was encoded (per-reg sgen vs encoded ugen, as args_noncb_clean compares)
+    for (unsigned m = sh->ab_noncb_patch_mask; m; m &= m - 1) { int r = __builtin_ctz(m); if (g_ubo_sgen[nvn_stage][r] > sh->ab_ugen) dirty_ncb |= 1u << r; }
+    int ugen_dirty = sh->ab_ugen != g_args_ugen[nvn_stage];   // Wave 13S: hoisted above the early return (the revalidate shortcut needs it)
+    if (rgen_ser_dirty) {   // Wave 13S: only the live-serial arm moved (119-159k slow encodes/300f in log 3_4, 96% g_ser_live_gen)
+        // Kinds whose RIDs this patch cannot re-resolve stay slow's (their slots follow serial state patch does not recompute):
+        for (int i = 0; i < sh->rf.nb; i++) { const nvn_rbind *b = &sh->rf.b[i];
+            switch (b->kind) { case NVN_RB_IMG: case NVN_RB_IMGU: case NVN_RB_TBUFU: case NVN_RB_SAMPU: case NVN_RB_SBUFU: case NVN_RB_SAMPT: case NVN_RB_SAMPD: case NVN_RB_SAMPA: bail = 3; goto pb_out; default: break; } }
+        if (!dirty_tx && !dirty_sb && !dirty_ncb && !ugen_dirty) {   // zero-copy revalidation: re-resolve every RID slot; identical -> restamp + bind, no arena, no memcpy
+            if (sh->rf.tbias_n && !sh->ab_np) ab_ix_build(sh);
+            const uint64_t *old_slots = (const uint64_t *)(const void *)sh->ab_cpu;
+            int has_ht = 0; for (int i = 0; i < sh->rf.nb; i++) if (sh->rf.b[i].kind == NVN_RB_TEXH || sh->rf.b[i].kind == NVN_RB_SAMPH) has_ht = 1;
+            uint64_t hgen0 = g_htab_snap_gen, ep0 = g_arena_epoch;
+            int changed = 0, miss = 0;
+            if (has_ht) os_unfair_lock_lock(&g_rmu);
+            for (int i = 0; i < sh->rf.nb && !changed && !miss; i++) { const nvn_rbind *b = &sh->rf.b[i];
+                uint64_t rid = 0; uint32_t lead = 0, tail = 0;
+                switch (b->kind) {
+                    case NVN_RB_TEX:
+                        if (!patch_tex_rid(b, nvn_stage, &rid, &lead, &tail)) { miss = 1; break; }
+                        if (old_slots[b->aid] != rid) changed = 1;
+                        else if (b->tbx) { int ix = b->tbx - 1, tix = (b->f1d && b->dtt == MTLTextureType2D) ? ix + (b->n ? b->n : 1) : -1;
+                            if (!sh->ab_tbias_ok || !sh->ab_tbias_cpu || sh->ab_tbias_epoch != g_arena_epoch || sh->ab_tbias_cpu[ix] != lead || (tix >= 0 && sh->ab_tbias_cpu[tix] != tail)) changed = 1; }
+                        break;
+                    case NVN_RB_TBUF:
+                        if (!patch_tbuf_rid(b, nvn_stage, &rid, &lead)) { miss = 1; break; }
+                        if (old_slots[b->aid] != rid) changed = 1;
+                        else if (b->tbx && (!sh->ab_tbias_ok || !sh->ab_tbias_cpu || sh->ab_tbias_epoch != g_arena_epoch || sh->ab_tbias_cpu[b->tbx - 1] != lead)) changed = 1;
+                        break;
+                    case NVN_RB_TEXU: { int ne = b->n ? b->n : 1;
+                        for (int k = 0; k < ne && !changed && !miss; k++) {
+                            if (!patch_texu_rid(b, nvn_stage, k, &rid, &lead, &tail)) { miss = 1; break; }
+                            if (old_slots[b->aid + k] != rid) changed = 1;
+                            else if (b->tbx) { int ix = b->tbx - 1 + k, tix = (b->dtt == MTLTextureType2D && (b->f1d || !b->n)) ? ix + (b->n ? b->n : 1) : -1;
+                                if (!sh->ab_tbias_ok || !sh->ab_tbias_cpu || sh->ab_tbias_epoch != g_arena_epoch || sh->ab_tbias_cpu[ix] != lead || (tix >= 0 && sh->ab_tbias_cpu[tix] != tail)) changed = 1; } }
+                        break; }
+                    case NVN_RB_TEXD: { int ne = b->n < 128 ? b->n : 128;
+                        for (int k = 0; k < ne && !changed && !miss; k++) { nvn_rbind tmp = *b; tmp.reg = S.tex[nvn_stage][k] ? k : NVN_SEPTEX_SLOT0 + k; tmp.aid = b->aid + k;
+                            if (!patch_tex_rid(&tmp, nvn_stage, &rid, &lead, &tail)) { miss = 1; break; }
+                            if (old_slots[tmp.aid] != rid) changed = 1;
+                            else if (b->tbx) { int ix = b->tbx - 1 + k, tix = (b->f1d && b->dtt == MTLTextureType2D) ? ix + (b->n ? b->n : 1) : -1;
+                                if (!sh->ab_tbias_ok || !sh->ab_tbias_cpu || sh->ab_tbias_epoch != g_arena_epoch || sh->ab_tbias_cpu[ix] != lead || (tix >= 0 && sh->ab_tbias_cpu[tix] != tail)) changed = 1; } }
+                        break; }
+                    case NVN_RB_TEXA: { int s0 = c2_tex_slot0(b->off);
+                        if (s0 < 0) { changed = 1; break; }
+                        for (int k = 0; k < b->n && !changed && !miss; k++) { int s = s0 + k; if (s >= NTEX) continue; nvn_rbind tmp = *b; tmp.reg = s; tmp.aid = b->aid + k;
+                            if (!patch_tex_rid(&tmp, nvn_stage, &rid, &lead, &tail)) { miss = 1; break; }
+                            if (old_slots[tmp.aid] != rid) changed = 1;
+                            else if (b->tbx) { int ix = b->tbx - 1 + k, tix = (b->f1d && b->dtt == MTLTextureType2D) ? ix + (b->n ? b->n : 1) : -1;
+                                if (!sh->ab_tbias_ok || !sh->ab_tbias_cpu || sh->ab_tbias_epoch != g_arena_epoch || sh->ab_tbias_cpu[ix] != lead || (tix >= 0 && sh->ab_tbias_cpu[tix] != tail)) changed = 1; } }
+                        break; }
+                    case NVN_RB_TEXH: case NVN_RB_SAMPH: {
+                        __unsafe_unretained id<MTLBuffer> pb = nil; uint64_t hg = htab_gpu(nvn_stage, b, &pb); (void)pb;
+                        if (!hg) miss = 1; else if (old_slots[b->aid] != hg) changed = 1;
+                        break; }
+                    default: break;   // SAMP/SAMPI (kgen1 + reg arms gate above), UBOP/CBUF/SSBO (pool/gen gates above), SUPPORT/C1/DRV (gen gates): slots provably stable under a ser-only move
+                } }
+            if (has_ht) os_unfair_lock_unlock(&g_rmu);
+            if (miss) { bail = 3; goto pb_out; }
+            if (has_ht && (g_htab_snap_gen != hgen0 || g_arena_epoch != ep0)) changed = 1;
+            if (!changed) {
+                bind_args(en, nvn_stage, metal_vertex, sh->ab_buf, sh->ab_gpu, sh->ab_off, sh->rf.abi);
+                sh->ab_rgen = g_args_rgen_gen; sh->ab_rgen_ser = g_args_rgen_ser_gen; sh->ab_pass = g_pass.serial; sh->ab_binst = g_draw_binst;
+                g_stat_args_reuse++;
+                if (rprof_enabled()) g_rprof.arg_rgen_reval++;
+                return 1;   // zero-copy: same block, no arena, no memcpy (an unrelated finalize no longer costs a slow encode)
+            }
+        }
+        // A RID actually changed (or ser-dirty rode along with other dirties): seed every RID-bearing slot so the normal resolve loop below re-resolves it all
+        for (int i = 0; i < sh->rf.nb; i++) { const nvn_rbind *b = &sh->rf.b[i];
+            switch (b->kind) {
+                case NVN_RB_TEX: case NVN_RB_TBUF: if (b->reg < NTEX) { dirty_tex[b->reg >> 6] |= 1ull << (b->reg & 63); dirty_tx = 1; } break;
+                case NVN_RB_TEXD: { int ne = b->n < 128 ? b->n : 128; for (int k = 0; k < ne; k++) { dirty_tex[k >> 6] |= 1ull << (k & 63); int s2 = NVN_SEPTEX_SLOT0 + k; dirty_tex[s2 >> 6] |= 1ull << (s2 & 63); } dirty_tx = 1; break; }
+                case NVN_RB_TEXA: { int s0 = c2_tex_slot0(b->off); if (s0 >= 0) for (int k = 0; k < b->n && s0 + k < NTEX; k++) { int s = s0 + k; dirty_tex[s >> 6] |= 1ull << (s & 63); } if (s0 >= 0) dirty_tx = 1; break; }
+                case NVN_RB_TEXH: case NVN_RB_SAMPH: case NVN_RB_TEXU: if (b->reg < 16) dirty_ncb |= 1u << b->reg; break;
+                default: break;
+            } }
+    }
+    if (!dirty_tx && !dirty_sb && !dirty_ncb) return 0;   // gens current: patch_cb's ugen-only route owns this (routing, not a bail: uncounted)
+    if (sh->rf.drv_read[0] && (dirty_tx || dirty_sb || ugen_dirty)) { bail = 4; goto pb_out; }   // c0's SSBO/UBO tables live in the copied block
+    if (sh->rf.drv_read[2] && dirty_tx) { bail = 4; goto pb_out; }   // c2's handle tables changed with the tex binds (also covers rf.dyn's c2 slot indices, Wave 13N: the unconditional dyn bail is gone)
+    // Wave 13R (Case A, audited in slow): no border bail. bmask/bk depend ONLY on sampler bindings - sid via
+    // bind_sid (SAMP slot, SAMPT combined handle, SAMPU UBO behind the hard gate, SAMPI const) and the
+    // per-sampler twin/factors (g_sview_w/g_sbk); `lone` (paired texture levels) only picks the wg vs w
+    // sampler RID, bk is g_sbk[sid] either way. Separate TEX binds never touch bmask/bk; SAMPT's combined
+    // handle is gated by the dirty-SAMPT switch below, SAMPD/SAMPA by theirs, sampler binds by kgen[1]
+    // above, sampler re-registration by rgen. The copied border block is provably still correct.
+    int ubop_sbl = 0;   // Wave 13Q: a dirty UBOP with sbx needs the sblen rewrite like a dirty SBUFP (slow's shared branch stamps both)
+    if (dirty_ncb) for (int i = 0; i < sh->rf.nb; i++) { const nvn_rbind *b = &sh->rf.b[i]; if (b->kind == NVN_RB_UBOP && b->sbx && b->reg < 16 && (dirty_ncb & (1u << b->reg))) ubop_sbl = 1; }
+    if (sh->rf.sblen) {   // Wave 13N: scoped - a tex-only patch copies the length table unchanged; an SSBO patch rewrites it below when ab_sblen_ok
+        if (!sh->ab_gnp) ab_gix_build(sh);
+        if ((dirty_sb || ubop_sbl) && !sh->ab_sblen_ok) { bail = 10; goto pb_out; }   // Wave 13R: sblen split from bord (bucket 10)
+    }
+    if (sh->rf.tbias_n && !sh->ab_np) ab_ix_build(sh);   // Wave 13O: ab_tbias_ok/aid for the table rewrite below
+    // Wave 13O: tbias patched per element (the resolvers return each dirty element's lead; entries rewritten below
+    // from the ab_tbias_cpu snapshot slow stamps). Wave 13P: f1d rows resolvers also return the tail word.
+    // SAMPD/SAMPA sampler RIDs follow tex binds and are not patched;
+    // TEXD/TEXA elements patch below. SAMPT's sampler RID follows its combined handle.
+    for (int i = 0; i < sh->rf.nb; i++) { const nvn_rbind *b = &sh->rf.b[i];
+        switch (b->kind) {
+            case NVN_RB_SAMPD: case NVN_RB_SAMPA: if (dirty_tx) { bail = 4; goto pb_out; } break;
+            case NVN_RB_SAMPT: if (b->reg < NTEX && (dirty_tex[b->reg >> 6] >> (b->reg & 63) & 1ull)) { bail = 4; goto pb_out; } break;   // reg >= NTEX: texhi - the thi gate above bailed iff kgen[0] moved, so here it is unchanged
+            default: break;
+        } }
+    // Resolve dirty slots first (no arena, no sbw notes yet); collect rw SSBO notes for replay on success.
+    struct { int aid; uint64_t val; uint8_t is_addr; } slots[NVN_REFL_MAXB]; int nslots = 0;   // Wave 13P: is_addr - val is a GPU address (SBUFP, za_check applies) vs a texture RID (TEX/TBUF/TEXD/TEXA); Wave 13Q: TEXH/SAMPH handle-table and UBOP addresses are GPU addresses too
+    uint64_t note_addr[16] = {0}, note_len[16] = {0};
+    struct { const nvn_rbind *b; uint64_t addr, size, len, off; int hit; } sbl_ents[16]; int nsbl = 0;   // Wave 13N: re-resolved SBUFPs whose sblen entries the rewrite below updates
+    struct { int ix; int tix; uint32_t w0, w1; } tb_ents[256]; int ntb = 0;   // Wave 13O: dirty tbias entries the rewrite below applies over the snapshot copy. Wave 13P: w0 = lead at ix, w1 = the f1d rows tail at tix (the tail group, ix+(n?n:1)); tix < 0 = no tail word (TBUF, buffer-dtt TEXD/TEXA, non-rows)
+    int did_ht = 0, sbl_ubop = 0, did_tu = 0;   // Wave 13Q: a TEXH/SAMPH/UBOP slot was re-resolved (patch ht counter); a UBOP sbx entry joined sbl_ents (sblen rewrite gates); Wave 13S: did_tu = a TEXU element was re-resolved (patch tu counter)
+    {   // Wave 13Q: dirty TEXH/SAMPH handle tables first, under g_rmu (htab_gpu's caller-held lock contract:
+        // encode_args_slow holds it across its binding loop and the other htab_gpu caller locks explicitly;
+        // htab_gpu_inner itself never locks). Taken only when a TEXH/SAMPH UBO is actually dirty.
+        int ht_dirty = 0;
+        if (dirty_ncb) for (int i = 0; i < sh->rf.nb; i++) { const nvn_rbind *b = &sh->rf.b[i]; if ((b->kind == NVN_RB_TEXH || b->kind == NVN_RB_SAMPH) && b->reg < 16 && (dirty_ncb & (1u << b->reg))) ht_dirty = 1; }
+        if (ht_dirty) {
+            uint64_t hgen0 = g_htab_snap_gen, ep0 = g_arena_epoch; int htbail = -1;
+            os_unfair_lock_lock(&g_rmu);
+            for (int i = 0; i < sh->rf.nb && htbail < 0; i++) { const nvn_rbind *b = &sh->rf.b[i];
+                if (!((b->kind == NVN_RB_TEXH || b->kind == NVN_RB_SAMPH) && b->reg < 16 && (dirty_ncb & (1u << b->reg)))) continue;
+                __unsafe_unretained id<MTLBuffer> pb = nil; uint64_t hg = htab_gpu(nvn_stage, b, &pb); (void)pb;
+                if (!hg) htbail = 6;
+                else if (nslots >= NVN_REFL_MAXB) htbail = 6;
+                else { slots[nslots].aid = b->aid; slots[nslots].is_addr = 1; slots[nslots++].val = hg; did_ht = 1; } }
+            os_unfair_lock_unlock(&g_rmu);
+            if (htbail >= 0) { bail = htbail; goto pb_out; }
+            if (g_htab_snap_gen != hgen0 || g_arena_epoch != ep0) { bail = 0; goto pb_out; }   // a resolve evicted a snap or rolled the arena: an unchanged TEXH/SAMPH slice in the copied block may no longer be live - slow re-encodes the lot
+        }
+    }
+    for (int i = 0; i < sh->rf.nb; i++) { const nvn_rbind *b = &sh->rf.b[i];
+        if (b->kind == NVN_RB_TEX && b->reg < NTEX && (dirty_tex[b->reg >> 6] >> (b->reg & 63) & 1ull)) {
+            uint64_t rid; uint32_t lead = 0, tail = 0; if (!patch_tex_rid(b, nvn_stage, &rid, &lead, &tail)) { bail = 6; goto pb_out; }
+            if (nslots >= NVN_REFL_MAXB) { bail = 6; goto pb_out; } slots[nslots].aid = b->aid; slots[nslots].is_addr = 0; slots[nslots++].val = rid;
+            if (b->tbx) { int ix = b->tbx - 1, tix = (b->f1d && b->dtt == MTLTextureType2D) ? ix + (b->n ? b->n : 1) : -1; if (ix >= sh->rf.tbias_n || tix >= (int)sh->rf.tbias_n || ntb >= 256) { bail = 6; goto pb_out; } tb_ents[ntb++] = (typeof(tb_ents[0])){ix, tix, lead, tail}; }
+        } else if (b->kind == NVN_RB_TBUF && b->reg < NTEX && (dirty_tex[b->reg >> 6] >> (b->reg & 63) & 1ull)) {
+            uint64_t rid; uint32_t lead = 0; if (!patch_tbuf_rid(b, nvn_stage, &rid, &lead)) { bail = 7; goto pb_out; }
+            if (nslots >= NVN_REFL_MAXB) { bail = 7; goto pb_out; } slots[nslots].aid = b->aid; slots[nslots].is_addr = 0; slots[nslots++].val = rid;
+            if (b->tbx) { int ix = b->tbx - 1; if (ix >= sh->rf.tbias_n || ntb >= 256) { bail = 7; goto pb_out; } tb_ents[ntb++] = (typeof(tb_ents[0])){ix, -1, lead, 0}; }
+        } else if (b->kind == NVN_RB_TEXD) {   // Wave 13N: element k = combined slot k else separate NVN_SEPTEX_SLOT0+k (slow's rule); patch the dirty elements
+            int n = b->n < 128 ? b->n : 128;
+            for (int k = 0; k < n; k++) { int s2 = NVN_SEPTEX_SLOT0 + k;
+                if (!((dirty_tex[k >> 6] >> (k & 63) & 1ull) | (dirty_tex[s2 >> 6] >> (s2 & 63) & 1ull))) continue;
+                nvn_rbind tmp = *b; tmp.reg = S.tex[nvn_stage][k] ? k : s2; tmp.aid = b->aid + k;
+                uint64_t rid; uint32_t lead = 0, tail = 0; if (!patch_tex_rid(&tmp, nvn_stage, &rid, &lead, &tail)) { bail = 6; goto pb_out; }
+                if (nslots >= NVN_REFL_MAXB) { bail = 6; goto pb_out; } slots[nslots].aid = tmp.aid; slots[nslots].is_addr = 0; slots[nslots++].val = rid;
+                if (b->tbx) { int ix = b->tbx - 1 + k, tix = (b->f1d && b->dtt == MTLTextureType2D) ? ix + (b->n ? b->n : 1) : -1; if (ix >= sh->rf.tbias_n || tix >= (int)sh->rf.tbias_n || ntb >= 256) { bail = 6; goto pb_out; } tb_ents[ntb++] = (typeof(tb_ents[0])){ix, tix, lead, tail}; } }
+        } else if (b->kind == NVN_RB_TEXA) {   // Wave 13N: element k = slot c2_tex_slot0(off)+k
+            int s0 = c2_tex_slot0(b->off);
+            if (s0 < 0) { if (dirty_tx) { bail = 4; goto pb_out; } continue; }   // unmappable: the thi gate bailed iff kgen[0] moved, so a dirty tex here means another binding moved it - stay safe
+            for (int k = 0; k < b->n; k++) { int s = s0 + k;
+                if (s >= NTEX || !(dirty_tex[s >> 6] >> (s & 63) & 1ull)) continue;
+                nvn_rbind tmp = *b; tmp.reg = s; tmp.aid = b->aid + k;
+                uint64_t rid; uint32_t lead = 0, tail = 0; if (!patch_tex_rid(&tmp, nvn_stage, &rid, &lead, &tail)) { bail = 6; goto pb_out; }
+                if (nslots >= NVN_REFL_MAXB) { bail = 6; goto pb_out; } slots[nslots].aid = tmp.aid; slots[nslots].is_addr = 0; slots[nslots++].val = rid;
+                if (b->tbx) { int ix = b->tbx - 1 + k, tix = (b->f1d && b->dtt == MTLTextureType2D) ? ix + (b->n ? b->n : 1) : -1; if (ix >= sh->rf.tbias_n || tix >= (int)sh->rf.tbias_n || ntb >= 256) { bail = 6; goto pb_out; } tb_ents[ntb++] = (typeof(tb_ents[0])){ix, tix, lead, tail}; } }
+        } else if (b->kind == NVN_RB_TEXU && b->reg < 16 && (dirty_ncb & (1u << b->reg))) {   // Wave 13S: bindless texture(s) from the dirty UBO (was the whole noncb bucket, 30-81k/300f)
+            int ne = b->n ? b->n : 1;
+            for (int k = 0; k < ne; k++) {
+                uint64_t rid; uint32_t lead = 0, tail = 0; if (!patch_texu_rid(b, nvn_stage, k, &rid, &lead, &tail)) { bail = 6; goto pb_out; }
+                if (nslots >= NVN_REFL_MAXB) { bail = 6; goto pb_out; } slots[nslots].aid = b->aid + k; slots[nslots].is_addr = 0; slots[nslots++].val = rid; did_tu = 1;
+                if (b->tbx) { int ix = b->tbx - 1 + k, tix = (b->dtt == MTLTextureType2D && (b->f1d || !b->n)) ? ix + (b->n ? b->n : 1) : -1; if (ix >= sh->rf.tbias_n || tix >= (int)sh->rf.tbias_n || ntb >= 256) { bail = 6; goto pb_out; } tb_ents[ntb++] = (typeof(tb_ents[0])){ix, tix, lead, tail}; } }
+        } else if (b->kind == NVN_RB_UBOP && b->reg < 16 && (dirty_ncb & (1u << b->reg))) {   // Wave 13Q: slow's shared SBUFP/UBOP branch on S.ubo[reg] (no sbw note: slow notes SBUFP only)
+            if (b->sbx && !sh->ab_sblen_ok) { bail = 10; goto pb_out; }   // sbx length entry needs the sblen rewrite slow stamps; without a valid table slow owns it (also covers !rf.sblen); Wave 13R: bucket 10 (sblen)
+            const p_bind_buf *u = &S.ubo[nvn_stage][b->reg];
+            if (!u->addr) {
+                if (nslots >= NVN_REFL_MAXB || (b->sbx && nsbl >= 16)) { bail = 8; goto pb_out; }
+                slots[nslots].aid = b->aid; slots[nslots].is_addr = 1; slots[nslots++].val = dummy_buf_gpu(); did_ht = 1;
+                if (b->sbx) { sbl_ents[nsbl++] = (typeof(sbl_ents[0])){b, 0, 0, 0, 0, 0}; sbl_ubop = 1; }
+            } else {
+                void *mb; uint64_t mo, gpu, blen = 0;
+                int hit = mtl_gpu_addr_len(u->addr, u->size ? u->size : 1, &mb, &mo, &gpu, &blen);
+                if (!hit && u->size > 1) hit = mtl_gpu_addr_len(u->addr, 1, &mb, &mo, &gpu, &blen);
+                if (!hit || nslots >= NVN_REFL_MAXB || (b->sbx && nsbl >= 16)) { bail = 8; goto pb_out; }
+                slots[nslots].aid = b->aid; slots[nslots].is_addr = 1; slots[nslots++].val = gpu; did_ht = 1;
+                if (b->sbx) { sbl_ents[nsbl++] = (typeof(sbl_ents[0])){b, u->addr, u->size, blen, mo, 1}; sbl_ubop = 1; }
+            }
+        } else if (b->kind == NVN_RB_SBUFP && b->reg < 16) {
+            int reg = b->reg, dirty = (dirty_sb & (1u << reg)) != 0;
+            int is_rw = b->rw && !(reg < 32 && (sh->sb_ro >> reg & 1));
+            if (!dirty && !is_rw) continue;
+            const p_bind_buf *u = &S.ssbo[nvn_stage][reg];
+            if (!u->addr) { if (dirty) { if (nslots >= NVN_REFL_MAXB) { bail = 8; goto pb_out; } slots[nslots].aid = b->aid; slots[nslots].is_addr = 1; slots[nslots++].val = dummy_buf_gpu(); if (b->sbx && nsbl < 16) sbl_ents[nsbl++] = (typeof(sbl_ents[0])){b, 0, 0, 0, 0, 0}; } continue; }
+            void *mb; uint64_t mo, gpu, blen = 0;
+            int hit = mtl_gpu_addr_len(u->addr, u->size ? u->size : 1, &mb, &mo, &gpu, &blen);
+            if (!hit && u->size > 1) hit = mtl_gpu_addr_len(u->addr, 1, &mb, &mo, &gpu, &blen);
+            if (!hit) { if (dirty) { bail = 8; goto pb_out; } continue; }
+            uint64_t room = blen > mo ? blen - mo : 0;
+            if (dirty) { if (nslots >= NVN_REFL_MAXB) { bail = 8; goto pb_out; } slots[nslots].aid = b->aid; slots[nslots].is_addr = 1; slots[nslots++].val = gpu; if (b->sbx && nsbl < 16) sbl_ents[nsbl++] = (typeof(sbl_ents[0])){b, u->addr, u->size, blen, mo, 1}; }
+            if (is_rw) { note_addr[reg] = u->addr; note_len[reg] = MIN(sbw_len(u->size, mb, mo), room); }
+        } }
+    if (ntb && (!sh->ab_tbias_ok || !sh->ab_tbias_cpu || sh->ab_tbias_epoch != g_arena_epoch)) { bail = 6; goto pb_out; }   // Wave 13O: no valid tbias snapshot to rewrite from (slow stamps it; a prior patch restamps on write-back)
+    if (sh->rf.sblen && sh->ab_sblen_ok && (dirty_sb || sbl_ubop)) {   // Wave 13N: sparse storage tables are slow's to build - bail if any rewritten binding needs one (checked on a snapshot copy, no block writes yet); Wave 13Q: UBOP sbx entries join the same check (sbuf_sparse accepts UBOP)
+        if (!sh->ab_sblen_cpu) { bail = 9; goto pb_out; }
+        memcpy(sblen_snap, sh->ab_sblen_cpu, DMSH_SBLEN_BYTES);
+        for (int j = 0; j < nsbl; j++) { const typeof(sbl_ents[0]) *e = &sbl_ents[j]; if (e->hit && sbuf_sparse(sblen_snap, e->b, e->addr, e->size, e->len > e->off ? e->len - e->off : 0)) { bail = 9; goto pb_out; } }
+    }
+    uint64_t kept_ugen = sh->ab_ugen;
+    if (!sh->ab_np) ab_ix_build(sh);
+    int ix_ok = sh->ab_np != 0xff;
+    int cbs_dirty = !ix_ok || (sh->ab_has_cbsize && (sh->ab_cbs_gen != g_cbsize_gen[nvn_stage] || sh->ab_cbs_epoch != g_arena_epoch));
+    unsigned dirty_cb = ~0u;
+    if (ix_ok && !sh->ab_cb_other) { dirty_cb = 0; for (unsigned m = sh->ab_cb_mask; m; m &= m - 1) { int r = __builtin_ctz(m); if (g_ubo_sgen[nvn_stage][r] > kept_ugen) dirty_cb |= 1u << r; } }
+    NSUInteger arg_len = sh->arg_len ? sh->arg_len : sh->ae.encodedLength;
+    __unsafe_unretained id<MTLBuffer> ab; arena_at at = arena_take_u(arg_len, &ab); size_t off = at.off;
+    uint64_t ab_gpu = at.gpu;
+    uint64_t *p = (uint64_t *)(void *)at.cpu;
+    memcpy(p, sh->ab_cpu, arg_len);
+    uint64_t pgen = pool_gen_cur();
+    if (ix_ok && sh->ab_cb_direct) {
+        for (unsigned m = dirty_cb; m; m &= m - 1) {
+            int r = __builtin_ctz(m);
+            const nvn_rbind *b = &sh->rf.b[sh->ab_cb_bix[r]];
+            __unsafe_unretained id<MTLBuffer> use;
+            uint64_t gpu = cbuf_slot_u(sh, nvn_stage, b, pgen, &use);
+            p[b->aid] = gpu;
+            za_check(gpu, "argument block address slot", b->aid);
+        }
+        if (cbs_dirty && sh->ab_has_cbsize) {
+            __unsafe_unretained id<MTLBuffer> use;
+            uint64_t gpu = cbsize_table_u(nvn_stage, &use);
+            p[sh->ab_cbs_aid] = gpu;
+            za_check(gpu, "argument block address slot", sh->ab_cbs_aid);
+        }
+    } else {
+        int cnt = ix_ok ? sh->ab_np - 1 : sh->rf.nb;
+        const uint8_t *ix = ix_ok ? sh->ab_ix : NULL;
+        for (int j = 0; j < cnt; j++) { const nvn_rbind *b = &sh->rf.b[ix ? ix[j] : j]; __unsafe_unretained id<MTLBuffer> use;
+            if (b->kind == NVN_RB_CBUF) {
+                if ((unsigned)b->reg < 16 && (dirty_cb != ~0u ? !(dirty_cb >> b->reg & 1u) : g_ubo_sgen[nvn_stage][b->reg] <= kept_ugen)) continue;
+                p[b->aid] = cbuf_slot_u(sh, nvn_stage, b, pgen, &use); }
+            else if (b->kind == NVN_RB_CBSIZE) { if (cbs_dirty) p[b->aid] = cbsize_table_u(nvn_stage, &use); else continue; }
+            else continue;
+            za_check(p[b->aid], "argument block address slot", b->aid); }
+    }
+    for (int i = 0; i < nslots; i++) { p[slots[i].aid] = slots[i].val; if (slots[i].is_addr) za_check(slots[i].val, "argument block address slot", slots[i].aid); }   // Wave 13P: texture RIDs are small integers, not GPU addresses - za_check on them was the f293 "[RED] zero GPU address" false positive (slow gates on ZA_ADDR_KINDS)
+    if (sh->rf.sblen && sh->ab_sblen_ok && (dirty_sb || sbl_ubop)) {   // Wave 13N: rewrite the length table for the re-resolved bindings (ab_ix_build's table, sblen_put_len as slow writes it); Wave 13Q: incl. UBOP sbx entries
+        __unsafe_unretained id<MTLBuffer> sb2; arena_at sat = arena_take_u(DMSH_SBLEN_BYTES, &sb2); (void)sb2;
+        sblen_new = (uint32_t *)(void *)sat.cpu; memcpy(sblen_new, sh->ab_sblen_cpu, DMSH_SBLEN_BYTES);
+        for (int j = 0; j < nsbl; j++) sblen_put_len(sblen_new, sbl_ents[j].b, sbl_ents[j].hit ? sbl_ents[j].len : 0, sbl_ents[j].hit ? sbl_ents[j].off : 0);
+        p[sh->ab_sblen_aid] = sat.gpu; za_check(sat.gpu, "argument block address slot", sh->ab_sblen_aid);
+    }
+    if (ntb) {   // Wave 13O: rewrite the tbias table over the snapshot copy with only the dirty elements' new leads
+        // Wave 13P: f1d rows entries also rewrite their tail word at tix (both 0 on dummy paths, slow's
+        // zero-filled table) - 13O left the stale tail of the previous buffer clamping this element's fetches.
+        __unsafe_unretained id<MTLBuffer> tb2b; arena_at tat = arena_take_u(sh->rf.tbias_n * 4u, &tb2b); (void)tb2b;
+        tbias_new = (uint32_t *)(void *)tat.cpu; memcpy(tbias_new, sh->ab_tbias_cpu, sh->rf.tbias_n * 4u);
+        for (int j = 0; j < ntb; j++) { tbias_new[tb_ents[j].ix] = tb_ents[j].w0; if (tb_ents[j].tix >= 0) tbias_new[tb_ents[j].tix] = tb_ents[j].w1; }
+        p[sh->ab_tbias_aid] = tat.gpu; za_check(tat.gpu, "argument block address slot", sh->ab_tbias_aid);
+    }
+    for (int r = 0; r < 16; r++) if (note_addr[r]) sbw_note(note_addr[r], note_len[r], SBW_GPU);   // rw SSBO writes, as slow notes them
+    bind_args(en, nvn_stage, metal_vertex, ab, ab_gpu, off, sh->rf.abi);
+    sh->ab_buf = ab; sh->ab_cpu = at.cpu; sh->ab_gpu = ab_gpu; sh->ab_off = off; sh->ab_sub = g_sub_serial; sh->ab_epoch = g_arena_epoch; sh->ab_npend = g_npend; sh->ab_ubd_ver = g_ubd_ver; sh->ab_ugen = g_args_ugen[nvn_stage]; sh->ab_cbs_gen = g_cbsize_gen[nvn_stage]; sh->ab_cbs_epoch = g_arena_epoch; sh->ab_ggen = g_args_ggen[nvn_stage]; sh->ab_pushgen = g_args_pgen[nvn_stage]; sh->ab_rgen = g_args_rgen_gen; sh->ab_rgen_reg = g_args_rgen_reg_gen; sh->ab_rgen_ser = g_args_rgen_ser_gen; for (int k = 0; k < 4; k++) sh->ab_kgen[k] = g_args_kgen[nvn_stage][k];
+    sh->ab_pass = g_pass.serial; sh->ab_binst = g_draw_binst; sh->ab_fb_used = 0;   // Wave 13N: the copied+patched block is this pass's, encoded without feedback substitution (g_fb_n bailed above)
+    if (sblen_new) { sh->ab_sblen_cpu = sblen_new; sh->ab_sblen_epoch = g_arena_epoch; }
+    if (tbias_new) { sh->ab_tbias_cpu = tbias_new; sh->ab_tbias_epoch = g_arena_epoch; }   // Wave 13O
+    g_args_wrote[nvn_stage] = g_args_seq;
+    g_stat_args_patch++;
+    if (rprof_enabled()) { g_rprof.arg_patch++; if (dirty_tx) g_rprof.arg_patch_tx++; if (dirty_sb) g_rprof.arg_patch_sb++; if (did_ht) g_rprof.arg_patch_ht++; if (did_tu) g_rprof.arg_patch_tu++; }   // Wave 13Q: ht; Wave 13S: tu
+    return 1;
+pb_out:
+    if (rprof_enabled()) g_rprof.arg_patch_bail[bail]++;   // Wave 13N
+    return 0;
 }
 static inline __attribute__((always_inline)) int encode_args(__unsafe_unretained id<MTLCommandEncoder> en, __unsafe_unretained NvShader *sh, int nvn_stage, int metal_vertex) {
     uint64_t rp_ar; rprof_enter_args(&rp_ar);
@@ -22267,20 +22862,26 @@ static inline __attribute__((always_inline)) int encode_args(__unsafe_unretained
             }
         }
     }
+    // Wave 13O: cheap inline precheck before the noinline patch (log 5_3: patch was called twice per slow encode -
+    // here and again in encode_args_full_inner - 743,596 redundant attempts per 300f). ggen/rgen/push misses never pay it.
+    // Wave 13S: a ser-only rgen miss (ab_rgen_reg still current) also enters - encode_args_patch revalidates in zero-copy form.
+    if (synced && (unsigned)nvn_stage < NVN_RESOURCE_STAGES && sh->ab_buf && sh->ab_cpu && sh->ab_ggen == g_args_ggen[nvn_stage]
+        && (!sh->ab_has_rid || sh->ab_rgen == g_args_rgen_gen || sh->ab_rgen_reg == g_args_rgen_reg_gen) && (!sh->ab_push || sh->ab_pushgen == g_args_pgen[nvn_stage])
+        && encode_args_patch(en, sh, nvn_stage, metal_vertex)) { r = 1; goto out; }   // Wave 13M: dirty TEX/SSBO slots only - patch before counting/classifying the miss
     if (synced && rprof_enabled()) {   // Wave 13I: classify the fast-path miss (first failing gate)
-        if (!args_gen_ok(sh, nvn_stage)) { g_rprof.arg_mgen++; if ((unsigned)nvn_stage < NVN_RESOURCE_STAGES) g_rprof.arg_mgen_st[nvn_stage]++; int mw = args_gen_why(sh, nvn_stage); if (mw >= 0) { g_rprof.arg_mgen_why[mw]++; if (!mw) g_rprof.arg_ggen_tag[g_ggen_tag[nvn_stage]]++; } }   // Wave 13J: per-kind gate, counted by stage; Wave 13K: by cause; Wave 13L: generic by dirtying caller
+        if (!args_gen_ok(sh, nvn_stage)) { g_rprof.arg_mgen++; if ((unsigned)nvn_stage < NVN_RESOURCE_STAGES) g_rprof.arg_mgen_st[nvn_stage]++; int mw = args_gen_why(sh, nvn_stage); if (mw >= 0) { g_rprof.arg_mgen_why[mw]++; if (mw == 1 && sh->ab_tex_hi) g_rprof.arg_mgen_thi++; if (!mw) g_rprof.arg_ggen_tag[g_ggen_tag[nvn_stage]]++; } }   // Wave 13J: per-kind gate, counted by stage; Wave 13K: by cause; Wave 13L: generic by dirtying caller; Wave 13M: t_hi split
         else if (!args_scope_ok(sh, nvn_stage)) { g_rprof.arg_mpass++; if (sh->ab_pass != g_pass.serial) g_rprof.arg_mpass_new++; else g_rprof.arg_mpass_same++; }   // Wave 13J: cross-pass scope misses split by pass age (log 7: 0 - ab_pass relaxation buys nothing here, fb substitution keeps the gate)
         else if ((sh->rf.pool && sh->ab_pgen != g_pool_snap_gen) || (sh->rf.htab && sh->ab_hgen != g_htab_snap_gen)) g_rprof.arg_mpgen++;
         else if (sh->ab_ugen != g_args_ugen[nvn_stage]) g_rprof.arg_mugen++;
         else g_rprof.arg_mother++;
     }
-    r = encode_args_full_inner(en, sh, nvn_stage, metal_vertex, NULL, synced);
+    r = encode_args_full_inner(en, sh, nvn_stage, metal_vertex, NULL, synced, 0);   // Wave 13O: patch already attempted above (allow_patch 0: at most once per encode_args)
 out:
     rprof_leave_args(rp_ar);
     AP_E(3);
     return r;
 }
-static int encode_args_full_inner(__unsafe_unretained id<MTLCommandEncoder> en, __unsafe_unretained NvShader *sh, int nvn_stage, int metal_vertex, const rt_argument_values *rt, int synced) {
+static int encode_args_full_inner(__unsafe_unretained id<MTLCommandEncoder> en, __unsafe_unretained NvShader *sh, int nvn_stage, int metal_vertex, const rt_argument_values *rt, int synced, int allow_patch) {
     if ((unsigned)nvn_stage >= NVN_RESOURCE_STAGES) MDIE("argument encoding has unsupported resource stage %d", nvn_stage);
     if (!sh->ae) return 1;
     int render_binding = en && (id)g_enc == en;
@@ -22350,13 +22951,15 @@ static int encode_args_full_inner(__unsafe_unretained id<MTLCommandEncoder> en, 
             if (g_args_mesh && nvn_stage == 2 && b->kind == NVN_RB_GEOMETRY && (b->reg < 3 || b->reg == 4)) continue;   // mesh-local scratch, as args_check_addresses skips it
             za_check(p[b->aid], "argument block address slot", b->aid); }
         bind_args(en, nvn_stage, metal_vertex, ab, ab_gpu, off, sh->rf.abi);
-        sh->ab_buf = ab; sh->ab_cpu = at.cpu; sh->ab_gpu = ab_gpu; sh->ab_off = off; sh->ab_sub = g_sub_serial; sh->ab_epoch = g_arena_epoch; sh->ab_npend = g_npend; sh->ab_ubd_ver = g_ubd_ver; sh->ab_ugen = g_args_ugen[nvn_stage]; sh->ab_gen = g_args_gen[nvn_stage]; sh->ab_cbs_gen = g_cbsize_gen[nvn_stage]; sh->ab_cbs_epoch = g_arena_epoch; sh->ab_ggen = g_args_ggen[nvn_stage]; sh->ab_pushgen = g_args_pgen[nvn_stage]; for (int k = 0; k < 4; k++) sh->ab_kgen[k] = g_args_kgen[nvn_stage][k];   // Wave 13J/13L
+        sh->ab_buf = ab; sh->ab_cpu = at.cpu; sh->ab_gpu = ab_gpu; sh->ab_off = off; sh->ab_sub = g_sub_serial; sh->ab_epoch = g_arena_epoch; sh->ab_npend = g_npend; sh->ab_ubd_ver = g_ubd_ver; sh->ab_ugen = g_args_ugen[nvn_stage]; sh->ab_gen = g_args_gen[nvn_stage]; sh->ab_cbs_gen = g_cbsize_gen[nvn_stage]; sh->ab_cbs_epoch = g_arena_epoch; sh->ab_ggen = g_args_ggen[nvn_stage]; sh->ab_pushgen = g_args_pgen[nvn_stage]; sh->ab_rgen = g_args_rgen_gen; sh->ab_rgen_reg = g_args_rgen_reg_gen; sh->ab_rgen_ser = g_args_rgen_ser_gen; for (int k = 0; k < 4; k++) sh->ab_kgen[k] = g_args_kgen[nvn_stage][k];   // Wave 13M: rgen at encode   // Wave 13J/13L
+        sh->ab_pass = g_pass.serial; sh->ab_binst = g_draw_binst; sh->ab_fb_used = 0;   // Wave 13N (the route required ab_pass == current already; stage 2 is never fb-substituted)
         if (sblen) { sh->ab_sblen_cpu = sblen; sh->ab_sblen_epoch = g_arena_epoch; }
         g_args_wrote[nvn_stage] = g_args_seq;
         g_stat_args_patch++;
         return 1;
     }
     if (reusable && (args_cbuf_only(sh) || args_noncb_clean(sh, nvn_stage))) return encode_args_patch_cb(en, sh, nvn_stage, metal_vertex);   // Wave 13I: widened patch route
+    if (allow_patch && sh->ab_buf && encode_args_patch(en, sh, nvn_stage, metal_vertex)) return 1;   // Wave 13M: dirty direct TEX/SSBO slots only; Wave 13O: only on direct full encodes (encode_args already tried above)
     return encode_args_slow(en, sh, nvn_stage, metal_vertex, rt, arg_len, render_binding);
 }
 static __attribute__((noinline, cold)) void encode_args_cbdump_cold(__unsafe_unretained NvShader *sh, int nvn_stage, int reg, const p_bind_buf *u) {
@@ -22870,6 +23473,7 @@ static __attribute__((noinline)) int encode_args_slow(__unsafe_unretained id<MTL
             if (bl) PD("B %llu st%d border mask=%#x", g_stat_pass, nvn_stage, bmask);
         }
     }
+    sh->ab_bmask = bmask;   // Wave 13R: stamp for telemetry (patch copies preserve it; the border block is sampler-only, above)
     #undef USE
     os_unfair_lock_unlock(&g_rmu);
     if (render_binding && (id)g_enc != en) return 0;
@@ -22878,7 +23482,9 @@ static __attribute__((noinline)) int encode_args_slow(__unsafe_unretained id<MTL
     memcpy(at.cpu, slots, arg_len);
     if (gmem_aid >= 0) gmem_slot_note((uint64_t *)(void *)at.cpu + gmem_aid, gml_taken ? (__bridge void *)g_gml_last : NULL);   // the arena's own CPU address (no contents message: see ubo_read)
     bind_args(en, nvn_stage, metal_vertex, ab, at.gpu, off, sh->rf.abi);
-    sh->ab_buf = ab; sh->ab_cpu = at.cpu; sh->ab_gpu = at.gpu; sh->ab_off = off; sh->ab_pass = g_pass.serial; sh->ab_sub = (gmem_aid >= 0 || gml_taken) ? 0 : g_sub_serial; sh->ab_epoch = g_arena_epoch; sh->ab_npend = g_npend; sh->ab_ubd_ver = g_ubd_ver; sh->ab_binst = g_draw_binst; sh->ab_pgen = g_pool_snap_gen; sh->ab_hgen = g_htab_snap_gen; sh->ab_gen = g_args_gen[nvn_stage]; sh->ab_ugen = g_args_ugen[nvn_stage]; sh->ab_cbs_gen = g_cbsize_gen[nvn_stage]; sh->ab_cbs_epoch = g_arena_epoch; sh->ab_ggen = g_args_ggen[nvn_stage]; sh->ab_pushgen = g_args_pgen[nvn_stage]; for (int k = 0; k < 4; k++) sh->ab_kgen[k] = g_args_kgen[nvn_stage][k];   // Wave 13J: per-kind generations at encode; Wave 13L: push generation
+    sh->ab_buf = ab; sh->ab_cpu = at.cpu; sh->ab_gpu = at.gpu; sh->ab_off = off; sh->ab_pass = g_pass.serial; sh->ab_sub = (gmem_aid >= 0 || gml_taken) ? 0 : g_sub_serial; sh->ab_epoch = g_arena_epoch; sh->ab_npend = g_npend; sh->ab_ubd_ver = g_ubd_ver; sh->ab_binst = g_draw_binst; sh->ab_pgen = g_pool_snap_gen; sh->ab_hgen = g_htab_snap_gen; sh->ab_gen = g_args_gen[nvn_stage]; sh->ab_ugen = g_args_ugen[nvn_stage]; sh->ab_cbs_gen = g_cbsize_gen[nvn_stage]; sh->ab_cbs_epoch = g_arena_epoch; sh->ab_ggen = g_args_ggen[nvn_stage]; sh->ab_pushgen = g_args_pgen[nvn_stage]; sh->ab_rgen = g_args_rgen_gen; sh->ab_rgen_reg = g_args_rgen_reg_gen; sh->ab_rgen_ser = g_args_rgen_ser_gen; for (int k = 0; k < 4; k++) sh->ab_kgen[k] = g_args_kgen[nvn_stage][k];   // Wave 13M: rgen at encode   // Wave 13J: per-kind generations at encode; Wave 13L: push generation
+    sh->ab_fb_used = (nvn_stage == 1 && g_fb_n) ? 1 : 0;   // Wave 13N: feedback substitution is stage 1's (fb_pool_table); cross-pass reuse excludes fb-encoded blocks
+    sh->ab_tbias_cpu = tbias; sh->ab_tbias_epoch = g_arena_epoch;   // Wave 13O: snapshot for encode_args_patch's tbias rewrite (NULL without tbias_n, like sblen)
     sh->ab_sblen_cpu = sblen; sh->ab_sblen_epoch = g_arena_epoch;
     sh->ab_sbuf_epoch = has_sparse_buf ? sbuf_epoch : 0;
     sh->ab_sbuf_gen = g_args_sparse_seen;
@@ -23212,7 +23818,7 @@ static inline void state_bind_program(const void *a) {
             return;
         }
     }
-    if (__builtin_expect((bp_->stages & 0x20) && bp_->prog != S.cprog, 0)) { S.cprog = bp_->prog; }   // Wave 13L: no args_dirty(5) - compute blocks are per-shader (ab_buf on NvShader); switching the bound program changes no binding. bind_stages' combined-prog dirty (GG_PROG) still covers graphics switches
+    if (__builtin_expect((bp_->stages & 0x20) && bp_->prog != S.cprog, 0)) { S.cprog = bp_->prog; }   // Wave 13L: no args_dirty(5) - compute blocks are per-shader (ab_buf on NvShader); switching the bound program changes no binding. Wave 13O: graphics switches likewise never dirty (bind_stages only repoints S.prog; PSO_DIRTY_PROG covers pipelines, and the probe save/restores snapshot generations instead of a GG_PROG dirty)
     int gbits = gfx_stage_bits(bp_->stages);
     if (__builtin_expect(gbits != 0, 1)) { const prog_t *np = bind_stages(bp_->prog, gbits); if (np != S.prog) { S.prog = np; PSO_DIRTY_PROG(); } }
 }
@@ -23398,7 +24004,7 @@ static void pso_predict_rest(void) { uint64_t t0 = bp_now(); shader_prefetch_res
 // green and white, in every run with the prediction and in none without it (DM_NVN_PREDICT=0); a short prewarm list hid it, as fewer pipelines missed
 static void pso_predict_rest_(void) {
     if (!g_exec_next) return;
-    static typeof(S) Ssave; memcpy(&Ssave, &S, sizeof S);
+    static typeof(S) Ssave; memcpy(&Ssave, &S, sizeof S); args_snap_t asnap; args_snap_save(&asnap);   // Wave 13O: generations snapshot with S (restored below instead of a GG_PROG dirty)
     // Prediction replays OP_SCISSOR into R as well as the pipeline state in S.
     typeof(R.sc) sc0 = R.sc; int has_sc0 = R.has_sc;
     int pso_dirty = g_pso_dirty, dss_dirty = g_dss_dirty;
@@ -23474,7 +24080,7 @@ static void pso_predict_rest_(void) {
         else admitted += pso_pend_kick(qk, qv, qf, budget);
     }
     g_pp_admit += (uint64_t)admitted;
-    memcpy(&S, &Ssave, sizeof S); R.sc = sc0; R.has_sc = has_sc0; g_pso_dirty = pso_dirty; g_dss_dirty = dss_dirty; state_restore_caches(); prog_resolve();
+    memcpy(&S, &Ssave, sizeof S); R.sc = sc0; R.has_sc = has_sc0; g_pso_dirty = pso_dirty; g_dss_dirty = dss_dirty; args_snap_restore(&asnap); state_restore_caches_nodirty(); prog_resolve();   // Wave 13O: no GG_PROG dirty (generations restored with S above)
     static int logged; if (g_pp_kicked > (uint64_t)kicked0 && logged++ < 20) MLOG("parallel precompile: %d draws left in this submission, %d pipelines handed to the background", draws, (int)g_pp_kicked - kicked0);
 }
 
@@ -24308,7 +24914,7 @@ void ms_after(void) {
         id<MTL4ComputeCommandEncoder> ce = (id<MTL4ComputeCommandEncoder>)enc_c_begin(); [ce setArgumentTable:at];
         [at setTexture:v.gpuResourceID atIndex:0]; at_addr(at, s->b.gpuAddress + e->off, 0, "magenta scan table slot", 0);
         enc_c_pso(ce, ps); enc_c_dispatch(ce, MTLSizeMake(tw, th, 1), MTLSizeMake(16, 16, 1)); enc_c_end(ce);
-        args_dirty_all(); s->fence = g_fence + 1;
+        s->fence = g_fence + 1;   // Wave 13R: no GG_HOST dirty - magenta scan runs on its own argument table/encoder (no S mutation, no encode_args), so game arg blocks stay valid
         if (v != t) defer_obj_unref(v);
     }
 }
@@ -24972,7 +25578,7 @@ static int fb_pool_depth(NvShader *fs, uint32_t dsw) {
             g_fb_pool_table[i].buf = nil;
         }
         g_fb_pool_nt = 0;
-        args_dirty(1);
+        args_dirty_tag(1, GG_FB);   // Wave 13M tag
     }
     if (fresh) {
         if (g_fb_pool_root != root) {
@@ -25089,7 +25695,7 @@ static __attribute__((noinline)) void fb_prepare_slow(__unsafe_unretained NvProg
     const int pool_was_active = g_fb_pool_seq && g_fb_pool_seq == g_draw_seq;
     g_draw_seq++; g_fb_n = 0;
     if (g_fb_rebind) { args_dirty_all_tag(GG_FB); g_fb_rebind = 0; }   // Wave 13L tag; the previous draw had a substituted binding: re-encode with the original bindings this time
-    if (!pr || (!R.rt.n && !R.rt.depth) || !fb_mode()) { if (pool_was_active) args_dirty(1); return; }
+    if (!pr || (!R.rt.n && !R.rt.depth) || !fb_mode()) { if (pool_was_active) args_dirty_tag(1, GG_FB); return; }   // Wave 13M tag
     __unsafe_unretained NvShader *fs = pr->sh[1];   // the program holds it
     fb_pass_sync();
     uint32_t dsw = 0;
@@ -25098,7 +25704,7 @@ static __attribute__((noinline)) void fb_prepare_slow(__unsafe_unretained NvProg
         if (S.ds.st && (S.st_wmask[0] || S.st_wmask[1]) && (S.ds.fail_f != NVN_STENCIL_OP_KEEP || S.ds.zfail_f != NVN_STENCIL_OP_KEEP || S.ds.zpass_f != NVN_STENCIL_OP_KEEP
             || S.ds.fail_b != NVN_STENCIL_OP_KEEP || S.ds.zfail_b != NVN_STENCIL_OP_KEEP || S.ds.zpass_b != NVN_STENCIL_OP_KEEP)) dsw |= FB_DS_STENCIL;
     }
-    if (!fs) { if (pool_was_active) args_dirty(1); fb_ds_before_write(dsw); g_fb_dwrote |= dsw; return; }   // vertex-only draws can still write either plane
+    if (!fs) { if (pool_was_active) args_dirty_tag(1, GG_FB); fb_ds_before_write(dsw); g_fb_dwrote |= dsw; return; }   // vertex-only draws can still write either plane (Wave 13M tag)
     uint64_t fgen = fbc_gen_load();
     int rt_same = g_fbsc.fs && fbc_rt_same(fgen);
     uint32_t rt_cmask;
@@ -25122,7 +25728,7 @@ static __attribute__((noinline)) void fb_prepare_slow(__unsafe_unretained NvProg
         }
         if (fs->rf.dyn) g_fb_dread |= FB_DS_BOTH;
     }
-    if (pool_was_active != (g_fb_pool_seq == g_draw_seq)) args_dirty(1);
+    if (pool_was_active != (g_fb_pool_seq == g_draw_seq)) args_dirty_tag(1, GG_FB);   // Wave 13M tag
     int fbc_hit = rt_same && g_fbsc.fs == fs && g_fbsc.agen == g_args_gen[1] && g_fbsc.fgen == fgen, fbc_keepable = 1;
     // When fbc_hit is true, no binding of fs names any color attachment of R.rt, so fb_tile_plan cannot find a tile-read attachment either.
     uint64_t tile[4]; int ntile = fbc_hit ? 0 : fb_tile_plan(pr, wm, tile);
@@ -25328,8 +25934,7 @@ static void ixc_run(const p_draw *dw, const p_draw_idx *di) {
         }
     }
     if (na) { at_addr(at, ag + (uint64_t)n * 32, 0, "index conversion table slot", 0); [ce setComputePipelineState:ps[0]]; [ce dispatchThreadgroups:MTLSizeMake((NSUInteger)na, 1, 1) threadsPerThreadgroup:MTLSizeMake(1, 1, 1)]; }
-    enc_c_end(ce);
-    args_dirty_all();
+    enc_c_end(ce);   // Wave 13R: no GG_HOST dirty - index conversion runs on its own argument table (bind_args rebinds the game block on its next encode)
     if (g_ixc_wr == ~0ull) g_ixc_wr = g_vbuf_write_epoch;
     if (!g_ixc_runs++) MLOG("indirect draw conversion: first time, %d draws (records for quads / fans / 8-bit indices become indexed indirect arguments in a compute pass before the render pass)", n);
     else if (g_ixc_runs % 3600 == 0) MLOG("indirect draw conversion: %llu times, render pass split %llu times", (unsigned long long)g_ixc_runs, (unsigned long long)g_ixc_splits);
@@ -25524,7 +26129,8 @@ static void fsm_plan(NvProg *pr0, const p_draw *dw0, const p_draw_idx *di0) {
     int nw = 1, nr = 0;
     if (!fsm_reads(pr0, dw0, di0, rd, &nr, FR) || !fsm_tex_access(&wr[0].a, R.rt.color[0])) return;
     wr[0].level = t0.level; wr[0].lo = t0.lo; wr[0].hi = t0.hi;
-    static typeof(S) Ssave; memcpy(&Ssave, &S, sizeof S); typeof(R) Rsave = R; int pso_dirty = g_pso_dirty, dss_dirty = g_dss_dirty;
+    static typeof(S) Ssave; memcpy(&Ssave, &S, sizeof S); args_snap_t asnap; args_snap_save(&asnap);   // Wave 13O: generations snapshot with S (restored below instead of a GG_PROG dirty)
+    typeof(R) Rsave = R; int pso_dirty = g_pso_dirty, dss_dirty = g_dss_dirty;
     __typeof__(g_fsp_plan) fp = g_fsp_plan; __unsafe_unretained id<MTLRenderPipelineState> fps[8]; for (int i = 0; i < 8; i++) fps[i] = g_fsp_ps[i];
     op_cursor cur = {.p = g_exec_next}; for (int k = 0; k < g_ret_n; k++) cur.ret[cur.ret_n++] = g_ret[k];
     for (int guard = 0, passed = 0; guard < 2048 && passed < 32 && g_fsm_np < FSM_MAX; guard++) {
@@ -25590,7 +26196,7 @@ static void fsm_plan(NvProg *pr0, const p_draw *dw0, const p_draw_idx *di0) {
         if (state_op(h.op, a)) continue;
         break;
     }
-    memcpy(&S, &Ssave, sizeof S); R = Rsave; g_pso_dirty = pso_dirty; g_dss_dirty = dss_dirty; state_restore_caches(); prog_resolve();
+    memcpy(&S, &Ssave, sizeof S); R = Rsave; g_pso_dirty = pso_dirty; g_dss_dirty = dss_dirty; args_snap_restore(&asnap); state_restore_caches_nodirty(); prog_resolve();   // Wave 13O: no GG_PROG dirty (generations restored with S above)
     g_fsp_plan = fp; for (int i = 0; i < 8; i++) g_fsp_ps[i] = fps[i];
 }
 static void fsm_attach(MTL4RenderPassDescriptor *pd) {
@@ -25652,7 +26258,8 @@ static int fsm_encode(id<MTL4RenderCommandEncoder> en, NvProg *pr, const p_draw 
 static void fsm_run(id<MTL4RenderCommandEncoder> en) {
     int n = g_fsm_na; g_fsm_na = 0;
     if (!n || !g_exec_next) return;
-    static typeof(S) Ssave; memcpy(&Ssave, &S, sizeof S); typeof(R) Rsave = R; int pso_dirty = g_pso_dirty, dss_dirty = g_dss_dirty, fn = g_fsp_n;
+    static typeof(S) Ssave; memcpy(&Ssave, &S, sizeof S); args_snap_t asnap; args_snap_save(&asnap);   // Wave 13O: generations snapshot with S (restored below instead of a GG_PROG dirty)
+    typeof(R) Rsave = R; int pso_dirty = g_pso_dirty, dss_dirty = g_dss_dirty, fn = g_fsp_n;
     uint8_t fl[8]; memcpy(fl, g_fsp_layer, sizeof fl); __unsafe_unretained id<MTLRenderPipelineState> fps[8]; for (int i = 0; i < 8; i++) fps[i] = g_fsp_ps[i];
     op_cursor cur = {.p = g_exec_next}; for (int k = 0; k < g_ret_n; k++) cur.ret[cur.ret_n++] = g_ret[k];
     for (int guard = 0, k = 0; guard < 4096 && k < n; guard++) {
@@ -25673,7 +26280,7 @@ static void fsm_run(id<MTL4RenderCommandEncoder> en) {
         if (h.op == OP_BARRIER || state_op(h.op, a)) continue;
         break;   // fsm_plan passed only state, targets, barriers and draws
     }
-    memcpy(&S, &Ssave, sizeof S); R = Rsave; g_pso_dirty = 1 | pso_dirty; g_dss_dirty = 1 | dss_dirty; state_restore_caches(); prog_resolve();
+    memcpy(&S, &Ssave, sizeof S); R = Rsave; g_pso_dirty = 1 | pso_dirty; g_dss_dirty = 1 | dss_dirty; args_snap_restore(&asnap); state_restore_caches_nodirty(); prog_resolve();   // Wave 13O: no GG_PROG dirty (generations restored with S above)
     g_fsp_n = fn; memcpy(g_fsp_layer, fl, sizeof fl); for (int i = 0; i < 8; i++) g_fsp_ps[i] = fps[i];
 }
 static void wide_run(const p_draw_idx *di) {
@@ -25709,8 +26316,7 @@ static void wide_run(const p_draw_idx *di) {
         [ce dispatchThreadgroups:MTLSizeMake(((NSUInteger)e->count + 63) / 64, 1, 1) threadsPerThreadgroup:MTLSizeMake(64, 1, 1)];
         e->gpu = ob.gpuAddress + oo;
     }
-    enc_c_end(ce);
-    args_dirty_all();
+    enc_c_end(ce);   // Wave 13R: no GG_HOST dirty - own argument table, no S mutation (as ixc above)
     g_wide_draws += (uint64_t)n; if (g_wide_wr == ~0ull) g_wide_wr = g_vbuf_write_epoch;
     if (!g_wide_runs++) MLOG("8-bit index GPU expansion: first time, %d draws (the indices have GPU-side writes in this submission; a compute pass expands them to 16 bits before the render pass)", n);
     else if (g_wide_runs % 3600 == 0) MLOG("8-bit index GPU expansion: %llu times, %llu draws, render pass split %llu times", (unsigned long long)g_wide_runs, (unsigned long long)g_wide_draws, (unsigned long long)g_wide_splits);
@@ -25812,8 +26418,7 @@ static void trst_run(const p_draw_idx *di) {
     id<MTL4ComputeCommandEncoder> ce = enc_c_begin(); [ce setArgumentTable:at]; [ce setComputePipelineState:ps];
     at_addr(at, jb.gpuAddress + jo, 0, "triangle-list restart table slot", 0);
     [ce dispatchThreadgroups:MTLSizeMake((NSUInteger)nj, 1, 1) threadsPerThreadgroup:MTLSizeMake(256, 1, 1)];
-    enc_c_end(ce);
-    args_dirty_all();
+    enc_c_end(ce);   // Wave 13R: no GG_HOST dirty - own argument table, no S mutation (as ixc above)
     g_trst_draws += (uint64_t)nj; if (g_trst_wr == ~0ull) g_trst_wr = g_vbuf_write_epoch;
     if (!g_trst_runs++) MLOG("triangle-list restart GPU compaction: first time, %d draws (direct triangle lists with primitive restart compacted before the render pass)", nj);
     else if (g_trst_runs % 3600 == 0) MLOG("triangle-list restart GPU compaction: %llu times, %llu draws, render pass split %llu times", (unsigned long long)g_trst_runs, (unsigned long long)g_trst_draws, (unsigned long long)g_trst_splits);
@@ -26098,8 +26703,7 @@ static void mdx_run(const p_draw *dw, const p_draw_idx *di) {
         e->out = og + 32 * (uint64_t)k; j[k] = (mjob){rg, cg, e->out, q[k].i, q[k].words}; }
     id<MTL4ComputeCommandEncoder> ce = enc_c_begin(); [ce setArgumentTable:at]; at_addr(at, ab.gpuAddress + ao, 0, "multi-draw indirect table slot", 0); [ce setComputePipelineState:ps];
     [ce dispatchThreadgroups:MTLSizeMake((NSUInteger)nj / 64, 1, 1) threadsPerThreadgroup:MTLSizeMake(64, 1, 1)];
-    enc_c_end(ce);
-    args_dirty_all();
+    enc_c_end(ce);   // Wave 13R: no GG_HOST dirty - own argument table, no S mutation (as ixc above)
     g_mdx_draws += (uint64_t)nq; if (g_mdx_wr == ~0ull) g_mdx_wr = g_vbuf_write_epoch;
     if (!g_mdx_runs++) MLOG("indirect-count multi-draw masking: first time, %d draws (their records are copied on the GPU, zeros past the count, before the render pass)", nq);
     else if (g_mdx_runs % 3600 == 0) MLOG("indirect-count multi-draw masking: %llu times, %llu draws (%llu encoded alone, mdx_next), render pass split %llu times (scans at a pass's opening %llu); waits for the GPU-written count %llu",
@@ -26625,7 +27229,8 @@ static void cs_hoist_try(NvProg *pr0, const p_draw *dw0, const p_draw_idx *di0) 
     static csh_rng rd[CSH_RN]; int nrd = 0;
     if (!csh_draw_reads(pr0, dw0, di0, rd, &nrd)) { g_csh_stop[0]++; g_csh_zero_run++; return; }
     op_cursor cur = {.p = g_exec_next}; for (int k = 0; k < g_ret_n; k++) cur.ret[cur.ret_n++] = g_ret[k];
-    static typeof(S) Ssave; memcpy(&Ssave, &S, sizeof S); typeof(R) Rsave = R; int pso_dirty = g_pso_dirty, dss_dirty = g_dss_dirty, moved = 0;
+    static typeof(S) Ssave; memcpy(&Ssave, &S, sizeof S); args_snap_t asnap; args_snap_save(&asnap);   // Wave 13O: generations snapshot with S (restored below instead of a GG_PROG dirty)
+    typeof(R) Rsave = R; int pso_dirty = g_pso_dirty, dss_dirty = g_dss_dirty, moved = 0;
     int dwrote = R.rt.depth && (S.ds.dw || S.ds.st);   // either plane: a compute texture view may read stencil
     for (int guard = 0; guard < 4096; guard++) {
         const uint8_t *q; op_hdr hq; const void *aq;
@@ -26652,7 +27257,7 @@ static void cs_hoist_try(NvProg *pr0, const p_draw *dw0, const p_draw_idx *di0) 
         g_csh_stop[5]++; break;   // anything else may end the pass, write memory or depend on the order (copies, updates, clears, targets, queries)
     }
     if (cur.bad) g_csh_stop[6]++;
-    memcpy(&S, &Ssave, sizeof S); R = Rsave; g_pso_dirty = pso_dirty || moved; g_dss_dirty = dss_dirty || moved; state_restore_caches(); prog_resolve();
+    memcpy(&S, &Ssave, sizeof S); R = Rsave; g_pso_dirty = pso_dirty || moved; g_dss_dirty = dss_dirty || moved; args_snap_restore(&asnap); state_restore_caches_nodirty(); prog_resolve();   // Wave 13O: no GG_PROG dirty (generations restored with S above)
     if (moved) g_csh_zero_run = 0; else g_csh_zero_run++;
     { static int once; if (moved && !once++) MLOG("compute dispatches moved ahead of the render pass they would split (DM_NVN_CS_HOIST): first case pass %llu, %d dispatches", g_stat_pass + 1, moved); }
 }
@@ -27507,7 +28112,14 @@ static id<MTL4ComputeCommandEncoder> dispatch_enc(void) {
     if (g_blit_ops) blit_barrier();
     g_bw_lo[0] = 0; g_bw_hi[0] = ~0ull; g_bw_n = 1; g_br_n = 0; g_blit_ops = 1; g_blit_full = 1;   // recorded as "everything written": the next copy or dispatch gets a barrier
     if (!g_blit_ct) { [e setArgumentTable:g_ct]; g_blit_ct = 1; }
-    args_dirty(5);   // Wave 13K: a dispatch encodes stage 5 only; args_dirty_all here (160+/frame) fenced off every render block after each dispatch
+    // Wave 13M: no args_dirty(5) (was Wave 13K's stage-5 dirty, still a 100% compute arg-cache missile in log 4_3:
+    // dispatch_ encodes BEFORE dispatch_enc_cs, so the dirty landed after every encode and hit the next one).
+    // Safety: encode_args' fast path and both patch routes bind_args() unconditionally (enc_c_args writes g_ct[abi]),
+    // so a host kernel that clobbered g_ct slots (accel/rb_swap write slots 0..5 directly) is rewritten by the next
+    // encode; internal kernels that encode their own shaders dirty explicitly (tess/geo). Hazard ranges for game
+    // dispatches are recomputed fresh in dispatch_enc_cs (cs_access_of_tex), never from the cached block, and rw SSBO
+    // sbw_notes are per-submission (args_scope_ok's ab_sub/ab_npend checks force a re-encode after any copy/update
+    // or new submission, re-noting then). drv_read[0] shaders already never fast-hit (scope_ok).
     return e;
 }
 // DM_CTL bufsnap (hle_hid.c): guest memory as the GPU leaves it right after the next dispatch of a shader, copied in the same encoder behind a barrier and saved when the
@@ -27683,7 +28295,7 @@ static id<MTL4ComputeCommandEncoder> dispatch_enc_cs(NvShader *cs, uint64_t ind)
         g_dw_tex = 1; g_dr_tex = 1;
         g_blit_ops++;
         if (!g_blit_ct) { [e setArgumentTable:g_ct]; g_blit_ct = 1; }
-        args_dirty(5);   // Wave 13K: stage 5 only (see dispatch_enc)
+        // Wave 13M: no args_dirty(5) (see dispatch_enc)
         return e;
     }
     id<MTL4ComputeCommandEncoder> e = blit_open(); g_gp_disp++;
@@ -27715,7 +28327,7 @@ static id<MTL4ComputeCommandEncoder> dispatch_enc_cs(NvShader *cs, uint64_t ind)
     if (tex_w) { g_dw_tex = 1; g_dr_tex = 1; }
     g_blit_ops++;
     if (!g_blit_ct) { [e setArgumentTable:g_ct]; g_blit_ct = 1; }
-    args_dirty(5);   // Wave 13K: stage 5 only (see dispatch_enc)
+    // Wave 13M: no args_dirty(5) (see dispatch_enc)
     return e;
 }
 // GPU-only compute containment (#2664), with one abort word per submission and one hit record per kernel in it. Reading the hit record in post_run (POST_LOOP_HIT) runs before
@@ -27829,7 +28441,7 @@ static void dispatch_(const p_dispatch *dp) {
                  m ? (unsigned long long)(dp->caller - (uint64_t)m->base) : (unsigned long long)dp->caller, dp->x, dp->y, dp->z, *(uint32_t *)u->addr);
         }
         rp_end(); if (g_blit) { enc_b_end(g_blit); g_blit = nil; }
-        args_dirty_all();
+        // Wave 13R: no GG_HOST dirty - the built-in kernel reads S.ubo[5]/S.ssbo[5] directly and runs on its own encoder via enc_c_args (no encode_args, no S mutation)
         id<MTL4ComputeCommandEncoder> ce = enc_c_begin();
         enc_c_pso(ce, ps);
         enc_c_args(ce, ((__bridge id<MTLBuffer>)ub).gpuAddress + uo, 0); enc_c_args(ce, ((__bridge id<MTLBuffer>)sb).gpuAddress + so, 1); enc_c_args(ce, ((__bridge id<MTLBuffer>)db).gpuAddress + dof, 2);   // Built-in compute kernel: cold path, take the addresses directly
@@ -28311,7 +28923,7 @@ static int copy_t2t_draw(id<MTLTexture> s, id<MTLTexture> d, unsigned sl, unsign
         [en setRenderPipelineState:ps]; [en drawPrimitives:MTLPrimitiveTypeTriangle vertexStart:0 vertexCount:3]; enc_r_end(en);
         defer_obj_unref(sv); if (stv) defer_obj_unref(stv);   // released after this submission has run
     }
-    args_dirty_all(); g_dss_dirty = 1; PSO_DIRTY();
+    g_dss_dirty = 1; PSO_DIRTY();   // Wave 13R: no GG_HOST dirty - the copy draw runs on its own argument table/encoder and never mutates S; encoder state invalidation kept above
     { static int once[2]; if (!once[depth]++) MLOG("format-converting / scaling texture copy: first case %dx%d format %lu → %dx%d format %lu%s%s", sr->width, sr->height, (unsigned long)s.pixelFormat, dr->width, dr->height, (unsigned long)d.pixelFormat,
                                                     linear && !depth ? " (bilinear)" : "", stencil ? (scopy ? " (depth + stencil)" : " (no stencil view possible, cleared to 0)") : ""); }
     return 1;
@@ -28405,7 +29017,7 @@ static void draw_tex(const p_draw_tex *c) {
         { static int once; if (!once++) MLOG("DrawTexture: first case %gx%g texels of a %lux%lu texture (format %lu) → %gx%g pixels of target %d (%lux%lu, format %lu)", c->s.x1 - c->s.x0, c->s.y1 - c->s.y0,
                                             (unsigned long)t.width, (unsigned long)t.height, (unsigned long)t.pixelFormat, dw, dh, k, (unsigned long)tw, (unsigned long)th, (unsigned long)d.pixelFormat); }
     }
-    args_dirty_all(); g_dss_dirty = 1; PSO_DIRTY();
+    g_dss_dirty = 1; PSO_DIRTY();   // Wave 13R: no GG_HOST dirty - draw-texture runs on its own argument table/encoder, no S mutation (encoder invalidation kept)
 }
 // ---------- Compressed-alias pairs: a block-compressed texture and an uncompressed one over the same storage ----------
 // On the Switch a texture of 8- or 16-byte texels, made at a BC texture's storage with its size in 4x4 blocks, is that texture's blocks: a write through either is a write of
@@ -29635,6 +30247,7 @@ static dlss_scaler *dlss_scaler_for(const p_dlss *c, id<MTLTexture> col, id<MTLT
     e->mask = built_mask;
     e->sc = built_sc;
     built_sc = nil;
+    alias_evict_idle(30, 0);   // Wave 13S: a new scaler is a resolution/format step - evict idle alias entries (old-resolution RTs) BEFORE the new resolution's targets pile past the CRITICAL wall (f2459's 8.18 s upload wait)
     if (!e->sc) MLOG("[RED] DLSS: MetalFX makes no temporal scaler for colour format %lu, depth %lu, motion %lu, output %lu, %lux%lu (scale %.2f-%.2f) → %lux%lu; scaling bilinearly", (unsigned long)col.pixelFormat,
                      (unsigned long)dep.pixelFormat, (unsigned long)mot.pixelFormat, (unsigned long)out.pixelFormat, (unsigned long)bw, (unsigned long)bh, e->lo, e->hi, (unsigned long)out.width, (unsigned long)out.height);
     else MLOG("DLSS: MetalFX temporal scaler %lux%lu (scale %.2f-%.2f, first content %lux%lu) → %lux%lu, colour format %lu, depth %lu, motion %lu, output %lu, reactive mask %lu", (unsigned long)bw, (unsigned long)bh, e->lo, e->hi,
@@ -32104,9 +32717,9 @@ static int up_mfx_encode(NvShader *cs) {
         [sc encodeToCommandBuffer:cb];
     });
     if (!sout && !copy_t2t_draw(drawn, out, 0, 0, 0, 0, &at0o, &orr, 0, 0)) {
-        args_dirty_all(); g_up_mfx_kept++; return 0;   // only the scratch image was scaled; the game's shader can still produce the output
+        g_up_mfx_kept++; return 0;   // only the scratch image was scaled; the game's shader can still produce the output (Wave 13R: no GG_HOST dirty - MetalFX + copies run off-arg-block, no S mutation)
     }
-    args_dirty_all();
+    // Wave 13R: no GG_HOST dirty - the scaler and its copies never encode_args a game shader or mutate S
     g_up_mfx_straight[0] += sin; g_up_mfx_straight[1] += sout;
     if (!g_up_mfx_n++) MLOG("upscaler: first dispatch of %s drawn by MetalFX, %dx%d at %d,%d of %lux%lu (format %lu, %s) → %dx%d at %d,%d of %lux%lu (format %lu, %s)%s", cs->key, ir.width, ir.height, ir.xoffset, ir.yoffset,
                             (unsigned long)in.width, (unsigned long)in.height, (unsigned long)in.pixelFormat, sin ? "straight" : "copied", orr.width, orr.height, orr.xoffset, orr.yoffset, (unsigned long)out.width,

@@ -159,8 +159,7 @@ static void ndve_encode(id<MTLTexture> rgba, id<MTLTexture> out, uint64_t wgpu) 
         [ce dispatchThreadgroups:MTLSizeMake(groups, 1, 1) threadsPerThreadgroup:MTLSizeMake(128, 1, 1)];
     }
     [ce barrierAfterStages:MTLStageDispatch | MTLStageBlit beforeQueueStages:MTLStageAll visibilityOptions:resource_vis()];   // what follows (4f41ccf2) waits for the image
-    enc_c_end(ce);
-    args_dirty_all();
+    enc_c_end(ce);   // Wave 13R: no GG_HOST dirty - NDVE network runs on its own argument table, reads (never mutates) S bindings
 }
 // The resampler 4f41ccf2: luma pre-pass, then one SIMD-group an 8x8 output block
 static int ndve_resample(NvShader *cs, id<MTLTexture> into) {
@@ -185,8 +184,7 @@ static int ndve_resample(NvShader *cs, id<MTLTexture> into) {
     [at setTexture:pic.gpuResourceID atIndex:0]; [at setTexture:dith.gpuResourceID atIndex:1]; [at setTexture:(into ? into : out).gpuResourceID atIndex:2];
     [ce dispatchThreadgroups:MTLSizeMake(80, 180, 1) threadsPerThreadgroup:MTLSizeMake(128, 1, 1)];
     [ce barrierAfterStages:MTLStageDispatch beforeQueueStages:MTLStageAll visibilityOptions:resource_vis()];
-    enc_c_end(ce);
-    args_dirty_all();
+    enc_c_end(ce);   // Wave 13R: no GG_HOST dirty - resampler on its own argument table, no S mutation
     return 1;
 }
 // DM_NDVE_ENGINE=check: an image of the engine's own like the game's, made once
@@ -204,8 +202,7 @@ static void ndve_compare(id<MTLTexture> a, id<MTLTexture> b, int slot) {
     [ce setComputePipelineState:g_nd.ps[NK_CMP]]; [at setTexture:a.gpuResourceID atIndex:0]; [at setTexture:b.gpuResourceID atIndex:1]; at_addr(at, g_nd.cnt.gpuAddress + 8 * slot, 1, "NDVE compare table slot", 0);
     [ce dispatchThreadgroups:MTLSizeMake((a.width + 15) / 16, (a.height + 15) / 16, 1) threadsPerThreadgroup:MTLSizeMake(16, 16, 1)];
     [ce barrierAfterStages:MTLStageDispatch beforeQueueStages:MTLStageAll visibilityOptions:resource_vis()];
-    enc_c_end(ce);
-    args_dirty_all();
+    enc_c_end(ce);   // Wave 13R: no GG_HOST dirty - engine check on its own argument table, no S mutation
     uint64_t *n = slot ? &g_nd.chk_rs : &g_nd.chk_net;
     if (++*n % 300 == 0) {
         const uint32_t *c = (const uint32_t *)g_nd.cnt.contents;

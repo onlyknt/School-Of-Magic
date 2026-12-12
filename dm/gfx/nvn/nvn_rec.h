@@ -576,7 +576,8 @@ static inline void rec_table_op(uint32_t op, __unsafe_unretained id t, uint64_t 
 - (void)setResource:(MTLResourceID)t atBufferIndex:(NSUInteger)i { rec_table_op(RO_T_RESOURCE,self,t._impl,i); }
 - (id)forwardingTargetForSelector:(SEL)s { rec_missing(self, s); }
 @end
-static inline id rec_table_real(__unsafe_unretained id t) { return [t isKindOfClass:[DmRecTable class]] ? ((DmRecTable *)t)->real : t; }
+static Class g_rec_table_cls;   // Wave 13S: cached once - object_getClass == instead of [t isKindOfClass:] objc_msgSend on the replay hot path (no subclasses of DmRecTable/DmRecCB exist)
+static inline id rec_table_real(__unsafe_unretained id t) { Class c = g_rec_table_cls; if (__builtin_expect(!c, 0)) c = g_rec_table_cls = [DmRecTable class]; return t && object_getClass(t) == c ? ((DmRecTable *)t)->real : t; }
 
 @interface DmRecEnc : NSObject @end
 @implementation DmRecEnc
@@ -588,8 +589,8 @@ static inline id rec_table_real(__unsafe_unretained id t) { return [t isKindOfCl
 - (void)barrierAfterEncoderStages:(MTLStages)a beforeEncoderStages:(MTLStages)b visibilityOptions:(MTL4VisibilityOptions)v { rec_t *r = rec_put(RO_BAR_ENCODER, 0); r->a[0] = a; r->a[1] = b; r->a[2] = v; }
 // Render
 - (void)setArgumentTable:(id)t atStages:(MTLRenderStages)s { id x = rec_table_real(t); int keep = x != t; rec_t *r = rec_put(RO_R_TABLE, !keep); r->a[0] = keep ? (uint64_t)(uintptr_t)(__bridge void *)x : rec_obj(x); r->a[1] = s; }
-- (void)setRenderPipelineState:(id)p { rec_t *r = rec_put(RO_R_PSO, 1); r->a[0] = rec_obj(p); }
-- (void)setDepthStencilState:(id)s { rec_t *r = rec_put(RO_R_DSS, 1); r->a[0] = rec_obj(s); }
+- (void)setRenderPipelineState:(id)p { rec_t *r = rec_put(RO_R_PSO, 0); r->a[0] = (uint64_t)(uintptr_t)(__bridge void *)p; }   // Wave 13S: no retain - the pipeline tables hold every pso_get_ return for the process lifetime (proven past rec_exec); was a cross-thread retain/release pair per bind
+- (void)setDepthStencilState:(id)s { rec_t *r = rec_put(RO_R_DSS, 0); r->a[0] = (uint64_t)(uintptr_t)(__bridge void *)s; }   // Wave 13S: no retain - dss_get's g_dss cache holds every state for good (never deleted)
 - (void)setViewport:(MTLViewport)v { rec_t *r = rec_put(RO_R_VIEWPORT, 0); memcpy(r->a, &v, sizeof v); }
 - (void)setScissorRect:(MTLScissorRect)s { rec_t *r = rec_put(RO_R_SCISSOR, 0); memcpy(r->a, &s, sizeof s); }
 - (void)setCullMode:(MTLCullMode)m { rec_put(RO_R_CULL, 0)->a[0] = m; }
@@ -619,7 +620,7 @@ static inline id rec_table_real(__unsafe_unretained id t) { return [t isKindOfCl
 - (void)setStencilStoreAction:(MTLStoreAction)a { rec_put(RO_R_STORE_S, 0)->a[0] = a; }
 // Compute and copies (Metal 4 copies are on the compute encoder)
 - (void)setArgumentTable:(id)t { id x = rec_table_real(t); int keep = x != t; rec_t *r = rec_put(RO_C_TABLE, !keep); r->a[0] = keep ? (uint64_t)(uintptr_t)(__bridge void *)x : rec_obj(x); }
-- (void)setComputePipelineState:(id)p { rec_t *r = rec_put(RO_C_PSO, 1); r->a[0] = rec_obj(p); }
+- (void)setComputePipelineState:(id)p { rec_t *r = rec_put(RO_C_PSO, 0); r->a[0] = (uint64_t)(uintptr_t)(__bridge void *)p; }   // Wave 13S: no retain - dispatch_pso's g_cps table + cs->c_cps hold every compute pipeline for good (as RO_R_PSO above)
 - (void)buildAccelerationStructure:(id)a descriptor:(id)d scratchBuffer:(MTL4BufferRange)s { rec_t *r=rec_put(RO_C_AS_BUILD,2);r->a[0]=rec_obj(a);r->a[1]=rec_obj(d);r->a[2]=s.bufferAddress;r->a[3]=s.length; }
 - (void)refitAccelerationStructure:(id)a descriptor:(id)d destination:(id)b scratchBuffer:(MTL4BufferRange)s { rec_t *r=rec_put(RO_C_AS_REFIT,3);r->a[0]=rec_obj(a);r->a[1]=rec_obj(d);r->a[2]=rec_obj(b);r->a[3]=s.bufferAddress;r->a[4]=s.length; }
 - (void)copyAccelerationStructure:(id)a toAccelerationStructure:(id)b { rec_t *r=rec_put(RO_C_AS_COPY,2);r->a[0]=rec_obj(a);r->a[1]=rec_obj(b); }
@@ -664,17 +665,20 @@ static inline id rec_table_real(__unsafe_unretained id t) { return [t isKindOfCl
 - (id)computeCommandEncoder { rec_put(RO_CE_BEGIN, 0); return [DmRecEnc new]; }
 @end
 
+static Class g_rec_cb_cls;   // Wave 13S: cached once (as g_rec_table_cls above)
+static inline int rec_is_rec_cb(__unsafe_unretained id cb) { Class c = g_rec_cb_cls; if (__builtin_expect(!c, 0)) c = g_rec_cb_cls = [DmRecCB class]; return cb && object_getClass(cb) == c; }
+
 // The replay's entry points
 static id rec_cb_new(void) { if (!rec_on()) return [g_dev newCommandBuffer]; rec_put(RO_CB_NEW, 0); return [DmRecCB new]; }
 // Work a framework encodes itself (MetalFX's scalers) needs the real command buffer: on the encoding thread, in order with the recorded encoders
 static void rec_cb_block(id cb, void (^block)(id<MTL4CommandBuffer>)) {
-    if ([cb isKindOfClass:[DmRecCB class]]) rec_put(RO_CB_BLOCK, 1)->a[0] = rec_obj([block copy]);
+    if (rec_is_rec_cb(cb)) rec_put(RO_CB_BLOCK, 1)->a[0] = rec_obj([block copy]);   // Wave 13S: cached-class check
     else block(cb);
 }
 static id rec_table(id t) { if (!rec_on() || !t) return t; DmRecTable *s = [DmRecTable new]; s->real = t; return s; }
 // The replay's main command buffer: committed once the uniform shadows queued so far are made (ubc_wait)
 static void rec_commit(id cb, DmCommitFB *fb, int end) {   // end: REC_CMT_NOW / REC_CMT_END / REC_CMT_SEG
-    if ([cb isKindOfClass:[DmRecCB class]]) {
+    if (rec_is_rec_cb(cb)) {   // Wave 13S: cached-class check
         atomic_fetch_add_explicit(&g_rx_queued, 1, memory_order_release);
         rec_t *r = rec_put(RO_COMMIT, 1); r->a[0] = rec_obj(fb); r->a[2] = ubc_head(); r->a[5] = (uint64_t)end;
         return;

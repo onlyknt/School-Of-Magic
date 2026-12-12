@@ -172,7 +172,12 @@ static __attribute__((noinline, cold)) void vertex_dump(__unsafe_unretained NvSh
     MTL4RenderPassDescriptor *rd = [MTL4RenderPassDescriptor new]; rd.renderTargetWidth = rd.renderTargetHeight = rd.defaultRasterSampleCount = 1;
     id<MTL4RenderCommandEncoder> en = enc_r_begin(rd); enc_r_pso(en, ps);
     { int bad = bind_vbufs(en, &vs->rf, &range, NULL); if (bad >= 0) { RED_ONCE(158, "vertex stream %d's buffer %#llx is in no memory pool; draw skipped", bad, (unsigned long long)S.vbuf[bad].address); enc_r_end(en); return; } }
-    vconv_bind(en, vs, 1, &range, NULL); args_dirty_all(); encode_args(en, vs, 0, 1); enc_r_vbuf(en, 13, gpu);
+    // Wave 13O: stage 0 generations + the VS's stamps saved/restored around the capture encode (as in
+    // geo_capture_one): the dump encodes the game's VS from the same S bindings.
+    uint64_t sg0[3] = {g_args_gen[0], g_args_ngen[0], g_args_ggen[0]}, sk0[4], stag0 = g_ggen_tag[0];
+    uint64_t v_ggen = vs->ab_ggen, v_rgen = vs->ab_rgen, v_ugen = vs->ab_ugen, v_push = vs->ab_pushgen, v_k[4];
+    for (int k = 0; k < 4; k++) { sk0[k] = g_args_kgen[0][k]; v_k[k] = vs->ab_kgen[k]; }
+    vconv_bind(en, vs, 1, &range, NULL); args_dirty_tag(0, GG_GEO); encode_args(en, vs, 0, 1); enc_r_vbuf(en, 13, gpu);   // Wave 13M tag; Wave 13N: stage 0 only (the capture encodes only the vertex stage)
     enc_r_draw_instanced(en, MTLPrimitiveTypePoint, lo, span, 1, (uint32_t)info[3]); enc_r_end(en);
     mdi_wait();
     char filename[1200]; if (all) snprintf(filename,sizeof filename,"%s_%04u_%s.bin",path,number,vs->key); else strlcpy(filename,path,sizeof filename);
@@ -180,7 +185,10 @@ static __attribute__((noinline, cold)) void vertex_dump(__unsafe_unretained NvSh
         if (all) for (uint64_t i=0;i<span;i++) fwrite((uint8_t *)output.contents + offset + 512 + i*144*4,1,16,f);
         else fwrite((uint8_t *)output.contents + offset + 512, 1, bytes, f); fclose(f); }
     MLOG("vertex dump %s: first %u, count %llu, %s", vs->key, lo, (unsigned long long)span, filename);
-    args_dirty_all(); g_enc_pso = nil; g_enc_dss = nil; g_ed.ok = 0;
+    g_args_gen[0] = sg0[0]; g_args_ngen[0] = sg0[1]; g_args_ggen[0] = sg0[2]; g_ggen_tag[0] = (uint8_t)stag0;   // Wave 13O: restore (was a second stage-0 dirty)
+    for (int k = 0; k < 4; k++) g_args_kgen[0][k] = sk0[k];
+    vs->ab_ggen = v_ggen; vs->ab_rgen = v_rgen; vs->ab_ugen = v_ugen; vs->ab_pushgen = v_push; for (int k = 0; k < 4; k++) vs->ab_kgen[k] = v_k[k];
+    g_enc_pso = nil; g_enc_dss = nil; g_ed.ok = 0;   // Wave 13M tag; Wave 13N: stage 0 only
 }
 static void geo_draw(NvProg *pr, const p_draw *dw0, const p_draw_idx *di0, uint32_t primitive_base);
 // A draw whose capture would need more scratch than the bound, drawn as smaller draws in the hardware's order: one instance at a time, then runs of a list topology's primitives
@@ -666,8 +674,8 @@ static void geo_mesh_encode(id<MTLRenderCommandEncoder> en_) {
     if (lean->rf.sblen && !lean->ab_gnp) ab_gix_build(lean);
     int sblen_ok = !lean->rf.sblen || (lean->ab_sblen_ok && lean->ab_sblen_cpu && lean->ab_sblen_epoch == g_arena_epoch);
     int geo_patch = !g_res_check_on && g_gme.sh == (__bridge const void *)lean && g_gme.gen == g_args_ngen[2] && sblen_ok && lean->ab_buf && (__bridge const void *)lean->ab_buf == g_gme.ab && lean->ab_off == g_gme.off;
-    if (!geo_patch) args_dirty(2);
-    g_args_mesh = GEO_MESH_GS_SLOT; g_args_geo_only = geo_patch; encode_args(en, lean, 2, 0); g_args_geo_only = 0; g_args_mesh = 0; args_dirty(2);
+    if (!geo_patch) args_dirty_tag(2, GG_GEO);   // Wave 13M tag
+    g_args_mesh = GEO_MESH_GS_SLOT; g_args_geo_only = geo_patch; encode_args(en, lean, 2, 0); g_args_geo_only = 0; g_args_mesh = 0; args_dirty_tag(2, GG_GEO);   // Wave 13M tag
     g_gme.sh = (__bridge const void *)lean; g_gme.ab = (__bridge const void *)lean->ab_buf; g_gme.off = lean->ab_off; g_gme.gen = 0;
     memcpy(g_geo_bind, save, sizeof save);
     if (geo_mesh_take(en)) return;   // drawn with its run, which sets the mesh stage's table itself (geo_mesh_flush_)
@@ -1280,7 +1288,7 @@ static int geo_prep_gpu(NvProg *pr, NvShader *vs, NvShader *gs, NvShader *reader
 static void geo_gs_gpu(id<MTL4ComputeCommandEncoder> ce, const geo_job *j, id<MTLComputePipelineState> __strong *pack) {
     g_draw_binst = j->first_instance;
     g_geo_bind[0] = j->input; g_geo_bind[1] = j->output; g_geo_bind[2] = j->raw; g_geo_bind[3] = j->info; g_geo_bind[4] = j->map;
-    args_dirty_all(); encode_args(ce, j->gs, 2, 0); enc_c_pso(ce, j->gs->geo_pso);
+    args_dirty_tag(2, GG_GEO); encode_args(ce, j->gs, 2, 0); enc_c_pso(ce, j->gs->geo_pso);   // Wave 13M tag; Wave 13N: stage 2 only (the GS kernel's own stage - game VS/FS/CS blocks keep their generations)
     enc_c_dispatch_indirect(ce, j->gs_dispatch, MTLSizeMake(32, 1, 1));
     swrite_note(j->pr); udc_note_draw(j->pr, 0); g_wr_epoch++; g_wr_geo++; g_mdx_epoch++;
     if (!j->emits) return;
@@ -1301,7 +1309,18 @@ static void geo_capture_one(id<MTL4RenderCommandEncoder> re, const geo_job *j) {
         if (bad >= 0) RED_ONCE(160, "vertex stream %d's buffer %#llx is in no memory pool; a geometry capture reads the buffer bound before", bad, (unsigned long long)S.vbuf[bad].address);
     }
     vconv_bind(re, j->vs, 1, &j->vertex_range, NULL);
-    args_dirty_all(); encode_args(re, j->vs, 0, 1); enc_r_vbuf(re, 13, j->capture_info);
+    // Wave 13O: the capture encodes the game's own VS from the same S bindings (only its output goes to the
+    // capture buffer). Save stage 0's generations and the VS's stamps, dirty to force the capture encode as
+    // before, then restore both: unrelated VS shaders keep their cached blocks (the stage-0 dirty wiped them
+    // 5,104 times per 300f in log 5_3), and j->vs fast-hits again on its next game draw.
+    { uint64_t sg0[3] = {g_args_gen[0], g_args_ngen[0], g_args_ggen[0]}, sk0[4], stag0 = g_ggen_tag[0];
+      uint64_t v_ggen = j->vs->ab_ggen, v_rgen = j->vs->ab_rgen, v_ugen = j->vs->ab_ugen, v_push = j->vs->ab_pushgen, v_k[4];
+      for (int k = 0; k < 4; k++) { sk0[k] = g_args_kgen[0][k]; v_k[k] = j->vs->ab_kgen[k]; }
+      args_dirty_tag(0, GG_GEO); encode_args(re, j->vs, 0, 1);   // Wave 13M tag; Wave 13N/O: stage 0 only, restored below
+      g_args_gen[0] = sg0[0]; g_args_ngen[0] = sg0[1]; g_args_ggen[0] = sg0[2]; g_ggen_tag[0] = (uint8_t)stag0;
+      for (int k = 0; k < 4; k++) g_args_kgen[0][k] = sk0[k];
+      j->vs->ab_ggen = v_ggen; j->vs->ab_rgen = v_rgen; j->vs->ab_ugen = v_ugen; j->vs->ab_pushgen = v_push; for (int k = 0; k < 4; k++) j->vs->ab_kgen[k] = v_k[k]; }
+    enc_r_vbuf(re, 13, j->capture_info);
     if (j->nruns) for (size_t r = 0; r < j->nruns; r++) {
         if (r) enc_r_vbuf(re, 13, j->capture_info + r * sizeof(nvn_geo_capture));
         enc_r_draw_indexed(re, MTLPrimitiveTypePoint, j->runs[2 * r + 1], MTLIndexTypeUInt32, j->capture_ix + (uint64_t)j->runs[2 * r] * 4, (j->nu - j->runs[2 * r]) * 4, j->di.instances, j->di.base_vertex, j->first_instance);
@@ -1312,7 +1331,7 @@ static void geo_capture_one(id<MTL4RenderCommandEncoder> re, const geo_job *j) {
 static void geo_gs_one(id<MTL4ComputeCommandEncoder> ce, const geo_job *j) {
     g_draw_binst = j->first_instance;
     g_geo_bind[0] = j->input; g_geo_bind[1] = j->output; g_geo_bind[2] = j->raw; g_geo_bind[3] = j->info; g_geo_bind[4] = j->compact_map ? j->compact_map : j->map;
-    args_dirty_all(); encode_args(ce, j->gs, 2, 0); enc_c_pso(ce, j->gs->geo_pso);
+    args_dirty_tag(2, GG_GEO); encode_args(ce, j->gs, 2, 0); enc_c_pso(ce, j->gs->geo_pso);   // Wave 13M tag; Wave 13N: stage 2 only
     enc_c_dispatch(ce, MTLSizeMake((j->np + 31) / 32, j->dw.instances, j->gs->geo_invocations), MTLSizeMake(32, 1, 1));
     if (j->lean) {
         [ce barrierAfterEncoderStages:MTLStageDispatch beforeEncoderStages:MTLStageDispatch visibilityOptions:MTL4VisibilityOptionDevice];
@@ -1334,10 +1353,25 @@ static void geo_raster(const geo_job *j, int last_in_run) {
     g_geo_program = raster; g_geo_indices = j->packed; g_geo_index_bytes = j->packed_size; g_geo_args = j->args;
     g_geo_omit_colors = !(j->reader->layer_out) && geo_color_omit();
     if (g_geo_omit_colors) g_geo_color_omits++;
-    args_dirty_all();
-    p_draw synthetic = {.prim = j->gs->geo_output == 1 ? 0 : j->gs->geo_output == 6 ? 1 : 4, .count = 3, .instances = 1, .base_instance = (int32_t)j->first_instance};
-    draw(&synthetic, NULL);
-    g_geo_omit_colors = 0; g_geo_program = nil; g_geo_vrange = NULL; g_geo_count = 0; args_dirty_all();
+    // Wave 13N/13O: the synthetic raster draw encodes the reader (stage 0, geometry-owned, its own NvShader)
+    // and the program's fragment shader (stage 1, shared with normal draws) under geo_bind state; neither draw
+    // mutates S.ubo/tex/ssbo. Save stages 0/1/5's generations BEFORE the pre-dirty and restore them after the
+    // draw (Wave 13N saved after it, re-imposing the bumped generations on every VS/FS/CS shader: GG_OTHER 78k +
+    // GG_GEO 20k per 300f in log 5_3). The reader's stamps stay post-dirty so it re-encodes next geometry draw;
+    // the shared fragment shader's stamps are restored too (its block contents derive from the same S bindings),
+    // unless the geo draw encoded it under feedback substitution (ab_fb_used changed), when its stamps stay
+    // mismatched and it re-encodes clean.
+    { uint64_t sg[3][4], sk[3][4], stag[3]; static const int stg[3] = {0, 1, 5};
+      NvShader *fs = raster->sh[1];
+      uint64_t f_ggen = fs->ab_ggen, f_rgen = fs->ab_rgen, f_ugen = fs->ab_ugen, f_push = fs->ab_pushgen, f_pass = fs->ab_pass, f_bin = fs->ab_binst, f_k[4]; uint8_t f_fb = fs->ab_fb_used;
+      for (int k = 0; k < 4; k++) f_k[k] = fs->ab_kgen[k];
+      for (int i = 0; i < 3; i++) { sg[i][0] = g_args_gen[stg[i]]; sg[i][1] = g_args_ngen[stg[i]]; sg[i][2] = g_args_ggen[stg[i]]; sg[i][3] = g_args_pgen[stg[i]]; stag[i] = g_ggen_tag[stg[i]]; for (int k = 0; k < 4; k++) sk[i][k] = g_args_kgen[stg[i]][k]; }
+      args_dirty_all_tag(GG_GEO);   // Wave 13M tag
+      p_draw synthetic = {.prim = j->gs->geo_output == 1 ? 0 : j->gs->geo_output == 6 ? 1 : 4, .count = 3, .instances = 1, .base_instance = (int32_t)j->first_instance};
+      draw(&synthetic, NULL);
+      g_geo_omit_colors = 0; g_geo_program = nil; g_geo_vrange = NULL; g_geo_count = 0; args_dirty_all_tag(GG_GEO);   // Wave 13M tag (the tag is restored below with the generations)
+      for (int i = 0; i < 3; i++) { g_args_gen[stg[i]] = sg[i][0]; g_args_ngen[stg[i]] = sg[i][1]; g_args_ggen[stg[i]] = sg[i][2]; g_args_pgen[stg[i]] = sg[i][3]; g_ggen_tag[stg[i]] = (uint8_t)stag[i]; for (int k = 0; k < 4; k++) g_args_kgen[stg[i]][k] = sk[i][k]; }
+      if (fs->ab_fb_used == f_fb) { fs->ab_ggen = f_ggen; fs->ab_rgen = f_rgen; fs->ab_ugen = f_ugen; fs->ab_pushgen = f_push; fs->ab_pass = f_pass; fs->ab_binst = f_bin; for (int k = 0; k < 4; k++) fs->ab_kgen[k] = f_k[k]; } }
     // Ordinary draws may enable color writes, so they must open their own pass.
     if (last_in_run && g_enc_geo_nocolor) rp_end();
     static int once; if (!once++) MLOG("geometry compute: vertex %s, geometry %s, %llu input primitives, %d instances", j->vs->key, j->gs->key, (unsigned long long)j->np, j->dw.instances);
@@ -1361,6 +1395,7 @@ static int geo_run_walk(id<MTL4RenderCommandEncoder> re) {
     int n = 1;
     if (!geo_hoist_on() || S.tf_on || g_geo_split_depth || !g_exec_next || g_ret_n > 8) return n;
     typeof(S) s0 = S; typeof(R) r0 = R; int pd = g_pso_dirty, dd = g_dss_dirty;
+    args_snap_t asnap; args_snap_save(&asnap);   // Wave 13R: scalar generations snapshot with S (was state_restore_caches' GG_PROG dirty on restore - 600x/300f)
     op_cursor cur = {.p = g_exec_next, .ret_n = g_ret_n}; memcpy(cur.ret, g_ret, sizeof(*g_ret) * (size_t)g_ret_n);
     const uint8_t *p; op_hdr h; const void *a;
     static geo_run_access run;   // 128 KiB: not on the stack
@@ -1385,7 +1420,7 @@ static int geo_run_walk(id<MTL4RenderCommandEncoder> re) {
         geo_capture_one(re, &g_geo_run[n]);
         n++;
     }
-    S = s0; R = r0; g_pso_dirty = pd; g_dss_dirty = dd; state_restore_caches();
+    S = s0; R = r0; g_pso_dirty = pd; g_dss_dirty = dd; args_snap_restore(&asnap); state_restore_caches_nodirty();   // Wave 13R: generations restored with S (13O probe pattern); walk-encoded blocks mismatch and re-encode, untouched game blocks fast-hit again
     return n;
 }
 static __attribute__((noinline)) void geo_draw_compute(__unsafe_unretained NvProg *pr, const p_draw *dw0, const p_draw_idx *di0, uint32_t primitive_base);
@@ -1417,6 +1452,7 @@ static __attribute__((noinline)) void geo_draw_compute(__unsafe_unretained NvPro
     if (n > 1) { g_geo_hoisted += n - 1; g_geo_hoist_runs++; }
     enc_r_end(re);
     typeof(S) s0 = S; typeof(R) r0 = R; int pd = g_pso_dirty, dd = g_dss_dirty;
+    args_snap_t asnap; args_snap_save(&asnap);   // Wave 13R: generations snapshot with S (was a GG_PROG dirty on restore)
     op_cursor cur = {.p = g_exec_next, .ret_n = g_ret_n};
     if (n > 1) memcpy(cur.ret, g_ret, sizeof(*g_ret) * (size_t)g_ret_n);
     id<MTL4ComputeCommandEncoder> ce = nil;
@@ -1431,7 +1467,7 @@ static __attribute__((noinline)) void geo_draw_compute(__unsafe_unretained NvPro
         if (g_geo_split_compute) { enc_c_end(ce); ce = nil; }
         packs += g_geo_run[i].emits != 0 && !g_geo_run[i].direct_count;
     }
-    if (n > 1) { S = s0; R = r0; g_pso_dirty = pd; g_dss_dirty = dd; state_restore_caches(); }
+    if (n > 1) { S = s0; R = r0; g_pso_dirty = pd; g_dss_dirty = dd; args_snap_restore(&asnap); state_restore_caches_nodirty(); }   // Wave 13R: generations restored with S (no GG_PROG dirty)
     int legacy = geo_pack_legacy(), small = 0;
     for (int i = 0; i < n; i++) if (!legacy && g_geo_run[i].emits && !g_geo_run[i].direct_count && g_geo_run[i].groups <= 1024) small++;
     if (small) {
@@ -1461,6 +1497,6 @@ static __attribute__((noinline)) void geo_draw_compute(__unsafe_unretained NvPro
         enc_c_dispatch(ce, MTLSizeMake((g_geo_run[i].packed_size / 4 + 63) / 64, 1, 1), MTLSizeMake(64, 1, 1));
     }
     if (ce) enc_c_end(ce);
-    args_dirty_all_tag(GG_GEO); g_enc_pso = nil; g_enc_dss = nil; g_ed.ok = 0;   // Wave 13L tag
+    args_dirty_tag(2, GG_GEO); g_enc_pso = nil; g_enc_dss = nil; g_ed.ok = 0;   // Wave 13L tag; Wave 13N: stage 2 only (the run's GS encodes already dirtied it per job; the pack kernels bind job buffers directly)
     geo_raster(j0, n == 1);
 }
